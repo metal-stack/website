@@ -38,7 +38,7 @@ The metal-stack project generally accepts contributions that make use of generat
 Please consider the following aspects when you open an issue or pull request:
 
 1. Create a meaningful description _why_ your contribution is needed.
-1. Try to set appropriate labels. For example, attach the `triage` label to your issue if you want it to be discussed in the next [planning meeting](./03-roadmap.mdx#planning-meetings). It might be useful to attend the meeting if you want to emphasize it being worked on.
+1. Try to set appropriate labels. For example, attach the `triage` label to your issue if you want it to be discussed in the next [planning meeting](./04-roadmap.mdx#planning-meetings). It might be useful to attend the meeting if you want to emphasize it being worked on.
 
 Regarding pull requests there are some additional guidelines to follow:
 
@@ -47,7 +47,7 @@ Regarding pull requests there are some additional guidelines to follow:
 1. Create a Draft Pull Request to the repository's main branch if you do not want to directly request a review from a code owner. It makes sense not to hold back your commits such that the community can notice there is progress going on.
 1. Create a meaningful description of the pull request and reference related issues if there are any. The pull request template explains what the content should include, please read it.
 1. Ask for merging your contribution by removing the draft marker. Repository maintainers (see [Code Ownership](#code-ownership)) are notified automatically, but you can also reach out to people directly if you want a review from a specific person. You can do so by mentioning them in a comment or reaching out to them on our Slack channel.
-1. In case you did not hear back from us within two weeks, add the `triage` label and participate in the next [planning meeting](./03-roadmap.mdx#planning-meetings).
+1. In case you did not hear back from us within two weeks, add the `triage` label and participate in the next [planning meeting](./04-roadmap.mdx#planning-meetings).
 
 ### Code Ownership
 
