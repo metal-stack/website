@@ -153,7 +153,7 @@ With this setup, you will be able to check the availability through Gateway whil
 curl https://<your-metal-api-domain>/v1/health --resolve '<your-metal-api-domain>:443:<new-gw-ip>'
 ```
 
-In case you use cert-manager and the `Certificate`s cannot be issued before you switch over the DNS entry with the configuration you use, it is possible to temporarily copy over the existing `Secret`s. If you need this strtegy, make sure that after completing the migration cert-manager can issue new certificates.
+In case you use cert-manager and the `Certificate`s cannot be issued before you switch over the DNS entry with the configuration you use, it is possible to temporarily copy over the existing `Secret`s. If you need this strategy, make sure that after completing the migration cert-manager can issue new certificates.
 
 To switch over a service to the Gateway, change the DNS record of that service from pointing to the Ingress Controller to the Gateway.
 
