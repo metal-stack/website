@@ -79,15 +79,18 @@ A shoot with one worker and two firewalls, managed by the Gardener. One client o
 | Event | Interruption of new incoming connections | Open incoming connection |
 | :--- | :--- | :--- |
 | Active firewall frozen, today's timers `2 8` | 6.8, 7.0 and 8.1 s | survives, stalls for up to 13 s |
-| Active firewall frozen, timers `1 3` on the firewalls only | 2.2, 2.4 and 3.0 s | survives, stalls for about 3.5 s |
+| Active firewall frozen, timers `1 3` on the firewalls only | 2.2 - 3.0 s (6 runs, 3 of them over only one leaf switch) | survives, stalls for about 3.5 s |
 | Active firewall frozen, detected by BFD | 0.85 - 1.0 s (3 runs) | survives, stalls for up to 1.8 s |
 | Frozen firewall returns after 10 s | 0.1 s | survives with `nf_conntrack_tcp_be_liberal=1` |
-| Rules deleted on the active firewall, restored, failback after one healthy minute | 1 of 1996 connections failed | survives |
-| Rolling update of both firewalls | 2 of 5388 connections failed | survives |
+| Rules deleted on the active firewall, restored, failback after one healthy minute | 1 of 1996 and 3 of 2075 connections failed | survives |
+| FRR restarted on the active firewall, failback after one healthy minute | 4 of 1996 connections failed | survives |
+| Rolling update of both firewalls (4 runs) | 1 to 19 connections failed, one gap of up to 0.95 s | survives |
 
-Open outgoing connections with a shared outgoing IP, from a pod and from the host network of the worker, survived all of these events with the same source port. New outgoing connections were interrupted for 1.3 s when the firewall was frozen, and for up to 6 s when its rules were deleted, because the SNAT is missing until the health check reacts.
+Open outgoing connections with a shared outgoing IP, from a pod and from the host network of the worker, survived these events with the same source port, with one exception: one of two open connections broke during a rolling update. The cause is not known and it could not be reproduced: with 200 open outgoing connections, none was lost in two rolling updates, a failover by the health check and the failback. New outgoing connections were interrupted for 1.3 s with BFD and up to 3.5 s with the timers `1 3` when the firewall was frozen, and for up to 6 s when its rules were deleted, because the SNAT is missing until the health check reacts.
 
-A broken path behind the leaf switch is not detected by any of the checks: after a crash of `zebra`, one leaf switch silently dropped all packets to the exit switch, although its BGP sessions were up. The standby firewall lost its connection to the API servers, and outgoing connections of pods broke during a failover. The results above were measured after this was repaired, those for the BGP timers over one leaf switch only, because `zebra` crashed again on the other one. This was a problem of the community version of SONiC and does not depend on this proposal.
+A broken path behind the leaf switch is not detected by any of the checks: after a crash of `zebra`, one leaf switch silently dropped all packets to the exit switch, although its BGP sessions were up. The standby firewall lost its connection to the API servers, and outgoing connections of pods broke during a failover. The results above were measured after this was repaired. The tests were repeated in a completely new mini-lab without BFD and with two healthy leaf switches. This was a problem of the community version of SONiC and does not depend on this proposal.
+
+One rolling update got stuck, because the leaf switches rejected the routes of the new firewalls. `bgpd` did not know the prefix lists for their ports, although `vtysh` showed them, so reloading FRR did not repair it. The configuration daemon `mgmtd` of FRR 10.3 had crashed on both switches before. The old firewalls kept the traffic, because they are only replaced after the new ones are healthy. The update finished as soon as the prefix lists were added to `bgpd`. This has to be checked on real switches, because it affects every replacement of a firewall.
 
 ### Why No State Synchronization
 
