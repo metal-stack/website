@@ -13,12 +13,12 @@ Running a second firewall does not work today: both announce the same routes wit
 This proposal adds a second firewall in standby, see [releases#263](https://github.com/metal-stack/releases/issues/263):
 
 1. **Failover by the fabric.** One firewall carries all traffic, the other one is ready to take over. The switches choose the firewall based on the BGP path length (_firewall distance_), without FCM or any other central component.
-2. **No connection state synchronization.** Connections survive a failover through the midstream pickup of the Linux connection tracking. For outgoing connections, both firewalls use the [same outgoing IP](#outgoing-ip).
+2. **No connection state synchronization.** Connections survive a failover through the midstream pickup of the Linux connection tracking. Outgoing connections only survive if static [outgoing IPs](#outgoing-ip) are configured with `egressRules`, otherwise they are reset.
 3. **Shorter BGP timers on the firewalls** to detect silent failures within about three seconds.
 
 Distributing the traffic over several active firewalls is not part of this proposal.
 
-All measurements were made in [labs](#appendix-lab-setup) without real switches and need to be confirmed on real hardware. The proposal was implemented and tested end-to-end in the mini-lab, see [results](#results-in-the-mini-lab). The only exception is the reuse of the ephemeral outgoing IP, the tests used `egressRules`.
+All measurements were made in [labs](#appendix-lab-setup) without real switches and need to be confirmed on real hardware. The proposal was implemented and tested end-to-end in the mini-lab, see [results](#results-in-the-mini-lab). The tests used `egressRules`.
 
 ## Current State
 
@@ -61,13 +61,13 @@ With `nf_conntrack_tcp_loose=1` (kernel default), Linux adopts an established TC
 | Connection | Result after failover |
 | :--- | :--- |
 | Incoming, client sends first | all survive |
-| Outgoing, different IP per firewall (no `egressRules`, today) | all reset. Without the reset rule below, they **hang** if the remote side silently drops unknown packets |
+| Outgoing, different IP per firewall (no `egressRules`, stays the default) | all reset. Without the reset rule below, they **hang** if the remote side silently drops unknown packets |
 | Outgoing, same IP, SNAT with `random` (`egressRules`, current configuration) | all reset |
-| Outgoing, same IP, SNAT without `random` (a pair of firewalls with this MEP) | all survive, because the source port is preserved. |
+| Outgoing, same IP, SNAT without `random` (`egressRules`, with this MEP) | all survive, because the source port is preserved. |
 
 Consequences:
 
-- A hanging connection is worse than a reset one. Where the outgoing IP changes, as in rolling updates of a single firewall without `egressRules`, the firewall itself must reject unknown outgoing packets from the node network (`ip saddr <node network> tcp flags & (syn|rst) == 0 ct state new reject with tcp reset`). In the lab, this turned all hanging connections into resets. Without the restriction to the node network, the rule would also reset incoming connections when a service sends first.
+- A hanging connection is worse than a reset one. Where the outgoing IP changes, the firewall itself must reject unknown outgoing packets from the node network (`ip saddr <node network> tcp flags & (syn|rst) == 0 ct state new reject with tcp reset`). In the lab, this turned all hanging connections into resets. Without the restriction to the node network, the rule would also reset incoming connections when a service sends first.
 - A firewall that was only unavailable for a short time still has its old connection table. The TCP windows are outdated when it takes over again, so it dropped the packets as invalid and connections were stuck (every run in the mini-lab). With `nf_conntrack_tcp_be_liberal=1`, they survived. The disadvantage is that packets outside of the TCP window are not dropped anymore.
 - If the side that did **not** open the connection sends first after the failover, its packets are dropped until the other side sends something. Applications waiting for data, like watches or message queues, should use short TCP keepalive intervals.
 
@@ -104,22 +104,16 @@ The active firewall announces the shortest path and attracts all traffic. The st
 
 ### Outgoing IP
 
-Both firewalls of a pair use the same outgoing IP. As only the active one attracts the traffic, the IP is not used in parallel:
+| `egressRules` | Outgoing IP | Open outgoing connections after a failover | Change |
+| :--- | :--- | :--- | :--- |
+| not set | ephemeral, different per firewall | are reset | add the reset rule |
+| set | static, shared by both firewalls | survive | remove `random`, announce the IPs with the distance |
 
-| `egressRules` | Outgoing IP of the pair |
-| :--- | :--- |
-| set | the configured static IPs |
-| not set | one ephemeral IP per external network with SNAT, which is passed on from firewall to firewall |
+This is also how firewalls get their IPs today. No static IP is allocated automatically. Clusters that need stable outgoing connections or a fixed outgoing IP, for example for an allowlist, should configure `egressRules`.
 
-No static IP is allocated automatically. The FCM reuses the ephemeral IP:
+With `egressRules`, each firewall still acquires an ephemeral IP of its own. It needs this IP for its own connections, for example from the firewall-controller to the API server: the responses to the shared IP always arrive at the active firewall, so the standby could not use it. Linux chooses the address that was added to the interface first. This is the own IP, because it is configured at boot. It has to be checked that the order cannot change at runtime.
 
-- For an existing cluster, it takes the IP that the current firewall has acquired, so the outgoing IP does not change when the second firewall is added. For a new cluster, it allocates the IP.
-- It adds the IP to the `egressRules` of every `Firewall` resource. The firewall-controller already configures and translates to these IPs.
-- It adds the machine ID of every new firewall to the tags of the IP. The metal-api only releases an ephemeral IP when the last machine is removed from it, so the IP survives rolling updates and is released with the cluster. The metal-api does not have to be changed.
-
-**Each firewall still needs an IP of its own**, which it acquires as today. The firewall-controller connects to the API server from the external network, also on the standby. The responses to the shared IP always arrive at the active firewall, so a standby without its own IP could not report its state or receive a new distance. A pair therefore needs one more IP per external network than it has firewalls. A firewall that existed before uses the shared IP for its own connections as well, until it is replaced.
-
-SNAT must not use `random` anymore for the shared IP. It was probably introduced to avoid port clashes. The effect of removing it has to be tested, especially for DNS.
+`random` was probably introduced to avoid port clashes. The effect of removing it has to be tested, especially for DNS.
 
 ### Announcing the Distance
 
@@ -175,7 +169,7 @@ apiVersion: metal.provider.extensions.gardener.cloud/v1alpha1
 kind: InfrastructureConfig
 firewall:
   replicas: 2   # new: 1 (default) or 2
-  egressRules:  # optional, otherwise an ephemeral IP is shared by both firewalls
+  egressRules:  # optional, shared by both firewalls
     - networkID: internet
       ips: [203.0.113.10]
 ```
@@ -184,8 +178,8 @@ The `FirewallDeployment` already has the field `replicas`. Cluster API uses the 
 
 ## Impact on Users
 
-- High availability is opt-in and requires a second machine and, without `egressRules`, one additional IP per external network.
-- The outgoing IP of a pair of firewalls does not change during rolling updates and failovers. It is ephemeral without `egressRules`, so it is lost if all firewalls are deleted.
+- High availability is opt-in and requires a second machine, which acquires one more ephemeral IP per external network.
+- Open outgoing connections only survive a failover or a rolling update with `egressRules`.
 - Clusters with one firewall benefit from shorter interruptions during rolling updates and resets instead of hanging connections.
 - Outgoing UDP traffic may get a new mapping after a failover.
 - Accepting packets outside of the TCP window (`nf_conntrack_tcp_be_liberal`) applies to all firewalls.
@@ -194,7 +188,7 @@ The `FirewallDeployment` already has the field `replicas`. Cluster API uses the 
 ## Roadmap
 
 1. **Distance**: port the pull requests, export route map, assignment and rolling update in the FCM. The os-installer has to be released first, followed by metal-hammer, firewall-controller and metal-images, then FCM and GEPM.
-2. **Connections**: reuse of the ephemeral outgoing IP in the FCM, reset rule, SNAT without `random`, Suricata, FQDN state.
+2. **Connections**: reset rule, SNAT without `random`, Suricata, FQDN state.
 3. **Detection**: BGP timers and health check.
 4. **Release**: `replicas` in GEPM, documentation, automated failover test in the mini-lab.
 
@@ -202,7 +196,6 @@ Non-goals are more than one active firewall and failover between partitions or z
 
 ## Open Questions
 
-- Should clusters with a single firewall also keep their ephemeral outgoing IP during rolling updates? This requires an additional IP for each of them.
 - Can `random` be removed for clusters with a high connection rate?
 - Do flowtables ([firewall-controller#158](https://github.com/metal-stack/firewall-controller/pull/158)) work with the failover, if this is picked up again?
 
