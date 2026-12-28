@@ -18,7 +18,7 @@ This proposal adds a second firewall in standby, see [releases#263](https://gith
 
 Distributing the traffic over several active firewalls is not part of this proposal.
 
-The proposal was implemented and tested in the [mini-lab](#appendix-tests) with `egressRules`. The results have to be confirmed on real switches.
+The proposal was implemented and tested with `egressRules` in the [mini-lab and on real hardware](#appendix-tests).
 
 ## Current State
 
@@ -42,17 +42,20 @@ Three kinds of traffic have to be distinguished:
 
 ## Failover Behavior
 
-Today, there is no failover, because clusters run a single firewall and the distance never reaches the network. The following results were measured in [labs](#appendix-tests) without real switches.
+Today, there is no failover, because clusters run a single firewall and the distance never reaches the network. The following results were measured in [labs](#appendix-tests) and in the demo rack of metal-stack, which has real servers and SONiC switches.
 
 ### Detection
 
-| Event | Without shorter timers and health check | With this MEP |
-| :--- | :--- | :--- |
-| Planned change of the distance | not measurable | not measurable |
-| Both links down | 0.2 - 1.2 s | same |
-| Kernel hang | 6.4 - 8.1 s (today's BGP timers `2 8`) | 2.2 - 3.0 s with the [timers](#bgp-timers) `1 3` |
-| Forwarding broken, BGP still running | **not detected** | 4 - 6 s with the [health check](#local-health-check) |
-| Rolling update of both firewalls | - | up to 0.95 s for new connections |
+| Event | Without shorter timers and health check (lab) | With this MEP (lab) | With this MEP (demo rack) |
+| :--- | :--- | :--- | :--- |
+| Planned change of the distance | not measurable | not measurable | - |
+| Power off | - | - | 0.3 s |
+| One link down | - | - | 1.3 s |
+| Both links down | 0.2 - 1.2 s | same | 0.9 s |
+| Kernel hang or crash | 6.4 - 8.1 s (today's BGP timers `2 8`) | 2.2 - 3.0 s with the [timers](#bgp-timers) `1 3` | 3.2 s |
+| Forwarding broken, BGP still running | **not detected** | 4 - 6 s with the [health check](#local-health-check) | 4.2 s |
+| Restart of FRR | - | - | 0.25 s |
+| Rolling update of both firewalls | - | up to 0.95 s for new connections | up to 1.0 s for new connections |
 
 ### Existing Connections
 
@@ -70,6 +73,8 @@ Consequences:
 - A hanging connection is worse than a reset one. Where the outgoing IP changes, the firewall itself must reject unknown outgoing packets from the node network (`ip saddr <node network> tcp flags & (syn|rst) == 0 ct state new reject with tcp reset`).
 - A firewall that was only unavailable for a short time still has its old connection table. The TCP windows are outdated when it takes over again, so it drops the packets as invalid. With `nf_conntrack_tcp_be_liberal=1`, the connections survive, but packets outside of the TCP window are not dropped anymore.
 - If the side that did **not** open the connection sends first after the failover, its packets are dropped until the other side sends something. Applications waiting for data, like watches or message queues, should use short TCP keepalive intervals.
+
+In the demo rack, connections survived as described, with one exception: if a failed link or a power off moves the route of a worker to its other port, open outgoing connections of **pods** are reset. The worker masquerades them, and Linux drops masqueraded connections when their interface changes. This happens on the worker, independent of the firewalls.
 
 This also applies to connections to service IPs, for example watches or large downloads: the new firewall adopts them with the next ACK of the client. UDP behaves alike, but was not tested.
 
@@ -240,8 +245,9 @@ Non-goals are more than one active firewall and failover between partitions or z
 ## Appendix: Tests
 
 - **Mini-lab**: a shoot with two firewalls and two virtual leaf switches (community version of SONiC). The active firewall was frozen, its rules were deleted, FRR was restarted, and both firewalls were replaced by rolling updates. Open incoming connections survived in all cases. None of 200 open outgoing connections was lost in two rolling updates and a failover by the health check, but one broke in an earlier update for an unknown reason.
+- **Demo rack**: a shoot with two firewalls on real servers, connected to two SONiC leaf switches and a spine, with 50 open connections per direction and 50 new connections per second. Both firewalls were in the same rack with one hop per distance. The boot configuration with the longest distance is essential: without it in the metal-hammer, a rolling update stalled the traffic for 27 s. With it, all 150 open connections survived.
 - **Network namespaces**: detection times and the behavior of 40 established TCP connections per case.
 - **Distance step**: the three topologies were built in network namespaces with FRR on all nodes. Connections between servers in all racks, the internet and other firewalls were checked with 0 to 10 additional hops, also with one failed link of the active firewall. All values from the minimum on worked. The value for different racks was confirmed on real SONiC switches with a spine, where up to 4 hops failed and 5 worked. Different pods and leaf switches directly connected to the exit switches were not tested on real switches.
-- **Not tested**: failover times with a step of 5 or 9, placement of the firewalls in different racks by the FCM, UDP, IPv6 and `toFQDNs`.
+- **Not tested**: many BGP sessions per leaf switch, failover times with a step of 5 or 9, placement of the firewalls in different racks by the FCM, UDP, IPv6 and `toFQDNs`.
 
-**To be checked on real switches:** one rolling update got stuck, because `bgpd` on the leaf switches did not know the prefix lists for the new firewalls after a crash of `mgmtd` (FRR 10.3). The old firewalls kept the traffic. This is independent of the proposal, but affects every replacement of a firewall.
+**To be observed:** in the mini-lab, one rolling update got stuck, because `bgpd` on the leaf switches did not know the prefix lists for the new firewalls after a crash of `mgmtd` (FRR 10.3). The old firewalls kept the traffic. This did not occur in the demo rack. It is independent of the proposal, but affects every replacement of a firewall.
