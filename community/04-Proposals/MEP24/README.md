@@ -115,10 +115,47 @@ router bgp 4200003073 vrf vrf104009
   advertise ipv4 unicast route-map FIREWALL-DISTANCE
 !
 route-map FIREWALL-DISTANCE permit 10
- set as-path prepend 4200003073 4200003073
+ set as-path prepend 4200003073 4200003073 4200003073 4200003073 4200003073
 ```
 
-The ASN is repeated once per distance. The leaf switches never have to delete a route during a change. With `bgp route-map delay-timer 1`, FRR applies a change after one second instead of five.
+The example shows a standby with distance `1`. The ASN is repeated five times per distance, see [below](#distance-step). The leaf switches never have to delete a route during a change. With `bgp route-map delay-timer 1`, FRR applies a change after one second instead of five.
+
+### Distance Step
+
+One additional hop per distance is only sufficient if both firewalls are in the same rack. Otherwise, a leaf switch next to the standby prefers the standby although its path was extended, and the two directions of a connection use different firewalls.
+
+The worst case is a server and its destination, for example another firewall, that are both in the rack of the standby. The path through the active firewall crosses the fabric twice, the path through the standby stays in the rack. These are the AS paths on the leaf switch of this rack:
+
+| Location of the firewalls | Path through the active firewall | Path through the standby |
+| :--- | :--- | :--- |
+| Different racks | `spine leaf1 ACTIVE leaf1 spine leaf2 destination` (7) | `STANDBY leaf2 destination` (3) |
+| Different pods with super-spines | `spine2 super spine1 leaf1 ACTIVE leaf1 spine1 super spine2 leaf3 destination` (11) | `STANDBY leaf3 destination` (3) |
+
+With 4 or 8 additional hops, both paths have the same length and the standby can still be chosen. So, 5 or 9 are required. For example, with 8 hops between two pods, the active firewall drops the response because it does not know the connection:
+
+```text
+request:  server > leaf3 > STANDBY > leaf3 > destination
+response: destination > leaf3 > spine2 > super > spine1 > leaf1 > ACTIVE (dropped)
+```
+
+With 9 hops, both directions use the active firewall:
+
+```text
+request:  server > leaf3 > spine2 > super > spine1 > leaf1 > ACTIVE > leaf1 > spine1 > super > spine2 > leaf3 > destination
+response: the same way back
+```
+
+The [measured](#appendix-tests) minimum depends on the location of the two firewalls:
+
+| Topology | Same rack | Different racks | Different pods |
+| :--- | :--- | :--- | :--- |
+| Leaf switches directly connected to the exit switches | 1 | 5 | - |
+| Spine | 1 | 5 | - |
+| Super-spine | 1 | 5 | 9 |
+
+Therefore, the number of hops per distance is configurable for each partition as `firewallDistanceStep` (`1` to `9`, default `5`). Only partitions in which the firewalls of a cluster can be placed in different pods need `9`. The FCM still assigns the distances `0` to `4` and `8`, and the firewall-controller multiplies them with the step.
+
+The longest distance `8` is an exception. It is always 45 hops, because it is already used at boot, when the step is not known yet. This is longer than all other distances, which are at most 4 x 9 = 36 hops.
 
 ### Assigning the Distance
 
@@ -161,6 +198,20 @@ firewall:
       ips: [203.0.113.10]
 ```
 
+The operator configures the [distance step](#distance-step) in the `CloudProfile`:
+
+```yaml
+apiVersion: metal.provider.extensions.gardener.cloud/v1alpha1
+kind: CloudProfileConfig
+metalControlPlanes:
+  prod:
+    partitions:
+      partition-a:
+        firewallDistanceStep: 5   # new: 1 to 9, default 5
+```
+
+GEPM passes the step to the `FirewallDeployment`, from where the FCM hands it over to the firewall-controller. A changed step can be applied to running firewalls: the active firewall keeps distance `0`, and only the path of the standby changes.
+
 The `FirewallDeployment` already has the field `replicas`. Cluster API uses the `FirewallDeployment` directly once [MEP-16](../MEP16/README.md) is implemented. The metal-apiserver is not changed.
 
 ## Impact on Users
@@ -174,7 +225,7 @@ The `FirewallDeployment` already has the field `replicas`. Cluster API uses the 
 
 ## Roadmap
 
-1. **Distance**: port the pull requests, export route map, assignment and rolling update in the FCM. The os-installer has to be released first, followed by metal-hammer, firewall-controller and metal-images, then FCM and GEPM.
+1. **Distance**: port the pull requests, export route map, distance step, assignment and rolling update in the FCM. The os-installer has to be released first, followed by metal-hammer, firewall-controller and metal-images, then FCM and GEPM.
 2. **Connections**: reset rule, SNAT without `random`, Suricata, FQDN state.
 3. **Detection**: BGP timers and health check.
 4. **Release**: `replicas` in GEPM, documentation, automated failover test in the mini-lab.
@@ -190,6 +241,7 @@ Non-goals are more than one active firewall and failover between partitions or z
 
 - **Mini-lab**: a shoot with two firewalls and two virtual leaf switches (community version of SONiC). The active firewall was frozen, its rules were deleted, FRR was restarted, and both firewalls were replaced by rolling updates. Open incoming connections survived in all cases. None of 200 open outgoing connections was lost in two rolling updates and a failover by the health check, but one broke in an earlier update for an unknown reason.
 - **Network namespaces**: detection times and the behavior of 40 established TCP connections per case.
-- **Not tested**: real switches and network interfaces, rack spreading, UDP, IPv6 and `toFQDNs`.
+- **Distance step**: the three topologies were built in network namespaces with FRR on all nodes. Connections between servers in all racks, the internet and other firewalls were checked with 0 to 10 additional hops, also with one failed link of the active firewall. All values from the minimum on worked. The value for different racks was confirmed on real SONiC switches with a spine, where up to 4 hops failed and 5 worked. Different pods and leaf switches directly connected to the exit switches were not tested on real switches.
+- **Not tested**: failover times with a step of 5 or 9, placement of the firewalls in different racks by the FCM, UDP, IPv6 and `toFQDNs`.
 
 **To be checked on real switches:** one rolling update got stuck, because `bgpd` on the leaf switches did not know the prefix lists for the new firewalls after a crash of `mgmtd` (FRR 10.3). The old firewalls kept the traffic. This is independent of the proposal, but affects every replacement of a firewall.
