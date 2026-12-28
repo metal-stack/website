@@ -175,7 +175,7 @@ This proposal depends on neither of them, but can be combined with both.
 - **Node CIDRs:** can Gardener and all of its extensions handle several node CIDRs per shoot?
 - **MTU:** SRv6 adds 48 bytes to each packet. Which MTU is required on the interconnect and the gateways?
 - **Fallback for a failed firewall:** a partition could temporarily use the firewall of another one through the interconnect, without additional servers. Is this worth the complexity as a later step?
-- **Label or peering:** the label keeps this proposal independent. MEP-21 proposes a validated field on the network instead. Should both use the same mechanism in the long term?
+- **Labels:** MEP-21 also uses labels to connect networks within a partition. Should the names of the labels be aligned, for example with the prefix `network.metal-stack.io`?
 - **Distance:** which latency between partitions is acceptable, for example for etcd?
 
 ## Alternatives
