@@ -14,7 +14,7 @@ This proposal adds a second firewall in standby, see [releases#263](https://gith
 
 1. **Failover by the fabric.** One firewall carries all traffic, the other one is ready to take over. The switches choose the firewall based on the BGP path length (_firewall distance_), without FCM or any other central component.
 2. **No connection state synchronization.** Connections survive a failover through the midstream pickup of the Linux connection tracking.
-3. **Shorter BGP timers on the firewalls** to detect silent failures within about three seconds. **BFD** can reduce this to about one second and follows as a later, optional step.
+3. **Shorter BGP timers on the firewalls** to detect silent failures within about three seconds.
 
 Distributing the traffic over several active firewalls is not part of this proposal.
 
@@ -51,7 +51,7 @@ Interruption in 3 runs per case:
 | :--- | :--- | :--- |
 | Planned change of the distance | not measurable | not measurable |
 | Both links down | 0.2 - 1.2 s | same |
-| Kernel hang | 6.4 - 8.1 s (today's BGP timers `2 8`) | 2.2 - 3.0 s with the [timers](#bgp-timers) `1 3`, later 0.9 s with [BFD](#bfd-later-step) |
+| Kernel hang | 6.4 - 8.1 s (today's BGP timers `2 8`) | 2.2 - 3.0 s with the [timers](#bgp-timers) `1 3` |
 | Forwarding broken, BGP still running | **not detected** | 4 - 6 s with the [health check](#local-health-check) (mini-lab, 2 runs) |
 
 ### Existing Connections
@@ -81,15 +81,14 @@ A shoot with one worker and two firewalls, managed by the Gardener. One client o
 | :--- | :--- | :--- |
 | Active firewall frozen, today's timers `2 8` | 6.8, 7.0 and 8.1 s | survives, stalls for up to 13 s |
 | Active firewall frozen, timers `1 3` on the firewalls only | 2.2 - 3.0 s (6 runs, 3 of them over only one leaf switch) | survives, stalls for about 3.5 s |
-| Active firewall frozen, detected by BFD | 0.85 - 1.0 s (3 runs) | survives, stalls for up to 1.8 s |
 | Frozen firewall returns after 10 s | 0.1 s | survives with `nf_conntrack_tcp_be_liberal=1` |
 | Rules deleted on the active firewall, restored, failback after one healthy minute | 1 of 1996 and 3 of 2075 connections failed | survives |
 | FRR restarted on the active firewall, failback after one healthy minute | 4 of 1996 connections failed | survives |
 | Rolling update of both firewalls (4 runs) | 1 to 19 connections failed, one gap of up to 0.95 s | survives |
 
-Open outgoing connections with a shared outgoing IP, from a pod and from the host network of the worker, survived these events with the same source port, with one exception: one of two open connections broke during a rolling update. The cause is not known and it could not be reproduced: with 200 open outgoing connections, none was lost in two rolling updates, a failover by the health check and the failback. New outgoing connections were interrupted for 1.3 s with BFD and up to 3.5 s with the timers `1 3` when the firewall was frozen, and for up to 6 s when its rules were deleted, because the SNAT is missing until the health check reacts.
+Open outgoing connections with a shared outgoing IP, from a pod and from the host network of the worker, survived these events with the same source port, with one exception: one of two open connections broke during a rolling update. The cause is not known and it could not be reproduced: with 200 open outgoing connections, none was lost in two rolling updates, a failover by the health check and the failback. New outgoing connections were interrupted for up to 3.5 s when the firewall was frozen, and for up to 6 s when its rules were deleted, because the SNAT is missing until the health check reacts.
 
-A broken path behind the leaf switch is not detected by any of the checks: after a crash of `zebra`, one leaf switch silently dropped all packets to the exit switch, although its BGP sessions were up. The standby firewall lost its connection to the API servers, and outgoing connections of pods broke during a failover. The results above were measured after this was repaired. The tests were repeated in a completely new mini-lab without BFD and with two healthy leaf switches. This was a problem of the community version of SONiC and does not depend on this proposal.
+A broken path behind the leaf switch is not detected by any of the checks: after a crash of `zebra`, one leaf switch silently dropped all packets to the exit switch, although its BGP sessions were up. The standby firewall lost its connection to the API servers, and outgoing connections of pods broke during a failover. The results above were measured after this was repaired. The tests were repeated in a completely new mini-lab with two healthy leaf switches. This was a problem of the community version of SONiC and does not depend on this proposal.
 
 One rolling update got stuck, because the leaf switches rejected the routes of the new firewalls. `bgpd` did not know the prefix lists for their ports, although `vtysh` showed them, so reloading FRR did not repair it. The configuration daemon `mgmtd` of FRR 10.3 had crashed on both switches before. The old firewalls kept the traffic, because they are only replaced after the new ones are healthy. The update finished as soon as the prefix lists were added to `bgpd`. This has to be checked on real switches, because it affects every replacement of a firewall.
 
@@ -144,15 +143,9 @@ The firewall-controller does not restore rules that were deleted at runtime, bec
 
 ### BGP Timers
 
-The firewalls use the timers `1 3` instead of `2 8` (os-installer). The hold time of a BGP session is the lower one of both sides, so the leaf switches also use 3 seconds without any change to metal-core. In the mini-lab, no session was lost while the CPU of the firewall was fully loaded for 25 seconds. This has to be observed on real switches with many sessions. 3 seconds is the lowest hold time that BGP allows.
+The firewalls use the timers `1 3` instead of `2 8` (os-installer). The hold time of a BGP session is the lower one of both sides, so the leaf switches also use 3 seconds without any change to metal-core. In the mini-lab, no session was lost while the CPU of the firewall was fully loaded for 25 seconds. This has to be observed on real switches with many sessions. 3 seconds is the lowest hold time that BGP allows. A pause of this length is acceptable for most applications, and open connections survive.
 
 Existing sessions keep their timers until they are established again, so the change becomes effective with new firewalls.
-
-### BFD (Later Step)
-
-A pause of three seconds is acceptable for most applications, and open connections survive. BFD reduces it to about one second, but requires `bfdd` on the switches. The community version of SONiC contains `bfdd`, but does **not start** it.
-
-BFD is therefore not part of the first release. It can be enabled per partition later: in the `FIREWALL` peer group of the leaf switches (metal-core, disabled by default) with the FRR defaults of 3 x 300 ms. The firewalls are already prepared (`bfdd` in the firewall image, BFD for the BGP sessions, UDP port 3784 allowed from `fe80::/64`), so they do not have to be replaced for this. BGP is not affected if only one side has enabled BFD. Unnumbered sessions work between FRR 10.4.1 on the firewall and 10.3 on the community version of SONiC, other versions have to be verified.
 
 ### Reload of FRR
 
@@ -191,7 +184,6 @@ The `FirewallDeployment` already has the field `replicas`. Cluster API uses the 
 2. **Connections**: reset rule, SNAT without `random`, Suricata, FQDN state.
 3. **Detection**: BGP timers and health check.
 4. **Release**: `replicas` in GEPM, documentation, automated failover test in the mini-lab.
-5. **BFD** (optional): start of `bfdd` on SONiC, activation per partition in metal-core.
 
 Non-goals are more than one active firewall and failover between partitions or zones.
 
