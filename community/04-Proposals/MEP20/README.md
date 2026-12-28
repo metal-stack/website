@@ -8,7 +8,9 @@ sidebar_position: 20
 
 ## **Summary**
 
-This MEP proposes a **Network Peering** feature for `metal-stack` to enable direct routing between private networks of a project, shared networks, and external networks without traversing a firewall. This enhances flexibility for east-west traffic, zone-aware routing, and firewall-less deployments while maintaining security constraints.
+This MEP proposes a **Network Peering** feature for `metal-stack` to enable direct routing between private networks of a project, shared networks, and external networks without traversing a firewall. This enhances flexibility for east-west traffic and firewall-less deployments while maintaining security constraints.
+
+This proposal connects **different networks within one partition**. Connecting the private networks of a cluster across partitions is covered by MEP-19 (Zone-Redundant Clusters), a second firewall within a partition by MEP-24 (Active/Passive Firewalls).
 
 ## **Motivation**
 
@@ -19,18 +21,15 @@ Private networks in `metal-stack` are isolated in **VRFs (Virtual Routing and Fo
     - With this new feature firewall traversal could be eliminated completely.
 2. **Cluster-to-Cluster Communication**
     - Enable direct routing between private networks (e.g., Kubernetes clusters) without firewall intervention.
-3. **Zone-Aware Routing**
-    - Keep traffic local within a datacenter (e.g., storage access) instead of routing across zones (e.g. over a remote firewall and back to local storage).
-4. **Firewall-Less Deployments**
+3. **Firewall-Less Deployments**
     - Directly expose internet-facing services (e.g., IPv6 nodes) without a firewall.
-5. **Enterprise/ISP Peering**
+4. **Enterprise/ISP Peering**
     - (Optional) Allow peering with external networks (e.g., corporate networks, ISPs).
 
 ### **Current Limitations**
 
 - All inter-network traffic must pass through a firewall.
 - No native support for direct VRF-to-VRF routing.
-- No zone-aware routing for storage or cluster traffic.
 
 ## **Proposal**
 
@@ -44,6 +43,7 @@ Introduce a **Network Peering** mechanism that allows controlled routing between
 
 - **No cross-project peering** (security boundary).
 - **No transitive peering** (peering must be explicitly configured).
+- **No peering across partitions** (see MEP-19).
 
 ## **Design**
 
@@ -97,7 +97,6 @@ metalctl network peering create \
 
 - **VRF Route Exchange**: Configure route exchange between VRFs on the leaf switches.
 - **Security Policies**: Ensure no cross-project leaks.
-- **Zone Awareness**: Prefer local routes over inter-zone routes.
 
 ### **4. Auto-Peering (Optional)**
 
@@ -110,7 +109,6 @@ metalctl network peering create \
 
 - **Performance**: Reduces latency for east-west traffic.
 - **Flexibility**: Enables new deployment models (e.g., firewall-less clusters).
-- **Zone Awareness**: Keeps storage traffic local.
 
 ### **Negative**
 
