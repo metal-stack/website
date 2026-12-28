@@ -21,6 +21,7 @@ The following server types are officially supported and verified by the metal-st
 | Supermicro | SuperServer                    | SSG-5019D8-TR12P | X11SDV-8C-TP8F | stable |
 | Supermicro | SuperServer                    | 2029UZ-TN20R25M  | X11DPU         | stable |
 | Supermicro | SuperServer                    | SYS-621C-TN12R   | X13DDW-A       | stable |
+| Supermicro | SuperServer                    | SYS-212GB-NR     | X14SBGM        | stable |
 | Supermicro | Microcloud                     | 5039MD8-H8TNR    | X11SDD-8C-F    | stable |
 | Supermicro | Microcloud                     | SYS-531MC-H8TNR  | X13SCD-F       | stable |
 | Supermicro | Microcloud                     | 3015MR-H8TNR     | H13SRD-F       | stable |
@@ -62,9 +63,7 @@ The following switch types are officially supported and verified by the metal-st
 |:----------|:--------------|:------------|:---------------|:-------|
 | Edge-Core | AS4600 Series | AS4625-54T  | Edgecore SONiC | stable |
 | Edge-Core | AS4600 Series | AS4630-54TE | Edgecore SONiC | stable |
-| Edge-Core | AS7700 Series | AS7712-32X  | Cumulus 3.7.13 | stable |
 | Edge-Core | AS7700 Series | AS7726-32X  | Cumulus 3.7.13 | stable |
-| Edge-Core | AS7700 Series | AS7712-32X  | Edgecore SONiC | stable |
 | Edge-Core | AS7700 Series | AS7726-32X  | Edgecore SONiC | stable |
 
 Other switch series and models might work but were not reported to us.
@@ -73,7 +72,7 @@ Other switch series and models might work but were not reported to us.
 
 On our switches we run [SONiC](https://sonicfoundation.dev). The metal-core writes network configuration specifically implemented for this operating system. Please also consider running SONiC on your switches if you do not want to run into any issues with networking.
 
-Our previous support for [Cumulus Linux](https://www.nvidia.com/en-us/networking/ethernet-switching/cumulus-linux/) will come to an end.
+[Cumulus Linux](https://www.nvidia.com/en-us/networking/ethernet-switching/cumulus-linux/) support in metal-stack is deprecated since Cumulus/Nvidia ended support for all of our currently supported switches.
 
 Of course, contributions for supporting other switch vendors and operating systems are highly appreciated.
 :::
@@ -96,3 +95,10 @@ This setup dedicated to testing environments, getting to know the metal-stack so
 This setup will yield in 8 usable machines, one of them can be configured to provide persistent CSI storage.
 
 ![Portable metal-stack Setup](starter.jpg)
+
+## Repurposing Hardware
+
+Once a server is managed by metal-stack, it cannot be used for other purposes in the same physical location.
+In order to repurpose the hardware, the machines need to be decommissioned by metal-stack and removed from the metal database.
+Once decommissioned, the machines' disks were wiped to prevent data leakage.
+The machines can then be physically relocated and reused again outside of metal-stack.
