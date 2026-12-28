@@ -46,33 +46,39 @@ Introduce a **Network Peering** mechanism that allows controlled routing between
 
 ## **Design**
 
-### **1. New Entity: `Peering`**
+### **1. New Field: `peered_networks`**
 
-A new `peering` resource will be introduced in `metal-api` and `metalctl`:
+No new entity is required. A private network (type `child`) gets an additional field with the networks it is peered with:
 
 ```yaml
-apiVersion: metal-stack.io/v1
-kind: Peering
-metadata:
-  name: privnet1-to-storage
-spec:
-  network1: privnet1-id
-  network2: storage-id
+id: privnet1
+type: child
+partition: fra-a
+project: 0f89286d-0429-4209-a8a9-8612befbff97
+peered_networks:   # new
+  - storage
 ```
+
+- It is sufficient to configure the peering on one of the two networks. The routes are exchanged in both directions.
+- The metal-apiserver only accepts networks of the same partition that either belong to the same project or have the type `child-shared`. Shared networks can already be used by other projects today, so no additional approval is needed.
+- Everyone who may edit the private network can configure its peerings.
+- A peering ends when the entry or the private network is removed. A network cannot be deleted while others are peered with it.
+
+A label would be possible as well, but a wrong value would be ignored silently. Because peering bypasses the firewall, it should be validated by the API.
 
 ### **2. CLI Commands**
 
 ```bash
-# Create a peering between two private networks
-metalctl network peering create --network1 privnet1 --network2 privnet2
+# Create a private network that is peered with a shared network
+metalctl network allocate --name privnet1 --partition fra-a --peered-networks storage
 
-# Create a peering between a private and shared network
-metalctl network peering create --network1 privnet1 --network2 storage
+# Change the peerings of an existing network
+metalctl network update privnet1 --peered-networks storage,privnet2
 ```
 
 ### **3. Implementation in `metal-core`**
 
-- **VRF Route Exchange**: Configure route exchange between VRFs on the leaf switches.
+- **VRF Route Exchange**: Configure route exchange between VRFs on the leaf switches. The metal-apiserver has to provide the peered VRFs and their prefixes together with the configuration of the switch ports.
 - **Security Policies**: Ensure no cross-project leaks.
 
 ### **4. Security**
@@ -89,7 +95,7 @@ Peered traffic does not pass the firewall, so **none of its rules apply** and th
 These extensions raise separate security questions and are not part of the first version:
 
 - **Internet access without a firewall**, for example for IPv6 nodes. The machines would be exposed without any filtering in the network.
-- **BGP peering with external networks**, such as enterprise networks or ISPs. This requires configuration of the exit switches and filters for the routes of the remote side.
+- **BGP peering with external networks**, such as enterprise networks or ISPs. This requires parameters per peering, for which a separate entity can be introduced then, configuration of the exit switches and filters for the routes of the remote side.
 - **Auto-peering** of all private networks of a project with the label `auto-peer: "true"`. Networks of a project are often separated on purpose.
 
 ## **Impact**
@@ -101,15 +107,15 @@ These extensions raise separate security questions and are not part of the first
 
 ### **Negative**
 
-- **Complexity**: Adds new configuration options.
+- **Complexity**: Adds a new configuration option.
 - **Security Risks**: Misconfigurations could expose networks.
 - **Operational Overhead**: Requires monitoring for route leaks.
 
 ## **Implementation Plan**
 
-1. **Phase 1**: Add `Peering` entity to `metal-api` and `metalctl`.
+1. **Phase 1**: Add the field `peered_networks` to the metal-apiserver and `metalctl`.
 2. **Phase 2**: Implement VRF route exchange in `metal-core`.
 
-## **Conclusion**
+## **Alternatives**
 
-This MEP enables **secure, flexible network peering** in `metal-stack`, addressing key use cases while maintaining security boundaries.
+- **Separate `Peering` entity**: only useful if a peering has properties or a lifecycle of its own, for example BGP parameters or an approval by a second project. Neither is part of this proposal.
