@@ -34,10 +34,11 @@ The FCM already assigns distances ([firewall-controller-manager#24](https://gith
 
 The [gardener-extension-provider-metal](https://github.com/metal-stack/gardener-extension-provider-metal) (GEPM) also sets the firewall replicas to a fixed `1`.
 
-Two traffic directions have to be distinguished:
+Three kinds of traffic have to be distinguished:
 
 - **Incoming** connections to service IPs are filtered, but **not** translated.
-- **Outgoing** connections are translated (SNAT), either to an IP that each firewall acquires automatically, or to the static IPs in `egressRules`, which are configured on **every** firewall.
+- **Outgoing** connections of the cluster are translated (SNAT), either to the ephemeral IP that each firewall acquires automatically, or to the static IPs in `egressRules`, which are configured on **every** firewall.
+- **Connections of the firewall itself**, mainly from the firewall-controller to the API server, always need an IP that belongs to this firewall only, see [below](#outgoing-ip).
 
 ## Failover Behavior
 
@@ -111,7 +112,18 @@ The active firewall announces the shortest path and attracts all traffic. The st
 
 This is also how firewalls get their IPs today. No static IP is allocated automatically. Clusters that need stable outgoing connections or a fixed outgoing IP, for example for an allowlist, should configure `egressRules`.
 
-With `egressRules`, each firewall still acquires an ephemeral IP of its own. It needs this IP for its own connections, for example from the firewall-controller to the API server: the responses to the shared IP always arrive at the active firewall, so the standby could not use it. Linux chooses the address that was added to the interface first. This is the own IP, because it is configured at boot. It has to be checked that the order cannot change at runtime.
+The outgoing IP of the cluster (SNAT address) must not be confused with the firewall's own IP:
+
+| | SNAT address | Own IP of the firewall |
+| :--- | :--- | :--- |
+| Used by | connections of the cluster | connections of the firewall itself: firewall-controller to the API server, updates of the Suricata rules, VPN |
+| Without `egressRules` | the own IP of the active firewall | ephemeral, acquired by each firewall |
+| With `egressRules` | static, the same on both firewalls | ephemeral, acquired by each firewall |
+| Responses arrive at | the active firewall | always this firewall, also in standby |
+
+The standby has to reach the API server as well, to report its state and to receive a new distance. With a shared IP as its only address, the responses would arrive at the active firewall. So, a shared SNAT address can only be used **in addition** to the own IP, never instead of it. This is already the case today, because each firewall acquires an ephemeral IP regardless of `egressRules`.
+
+With `egressRules`, both IPs are configured on the same interface, and Linux uses the one that was added first for the connections of the firewall. This is the own IP, because it is configured at boot. It has to be checked that the order cannot change at runtime.
 
 `random` was probably introduced to avoid port clashes. The effect of removing it has to be tested, especially for DNS.
 
