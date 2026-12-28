@@ -48,7 +48,7 @@ Once a proposal was accepted, an issue should be raised and the implementation s
 | [MEP-21](https://github.com/metal-stack/website/pull/242)      | Network Peering                                        | `In Discussion` |                                                                    |
 | [MEP-22](https://github.com/metal-stack/website/pull/380)      | Disk Selection in Filesystem Layouts                   | `In Discussion` |                                                                    |
 | [MEP-23](https://github.com/metal-stack/website/pull/382)      | Stateful Machine Reinstall                             | `In Discussion` |                                                                    |
-| [MEP-24](MEP24/README.md)                                      | Highly Available Firewalls                             | `In Discussion` | [releases#263](https://github.com/metal-stack/releases/issues/263) |
+| [MEP-24](MEP24/README.md)                                      | Active/Passive Firewalls                               | `In Discussion` | [releases#263](https://github.com/metal-stack/releases/issues/263) |
 
 ## Proposal Process
 

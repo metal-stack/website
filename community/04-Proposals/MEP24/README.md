@@ -1,27 +1,28 @@
 ---
-slug: /MEP-24-highly-available-firewalls
+slug: /MEP-24-active-passive-firewalls
 title: MEP-24
 sidebar_position: 24
 ---
 
-# Highly Available Firewalls
+# Active/Passive Firewalls
 
 The firewall of a cluster is a single point of failure. If the machine fails, the cluster is disconnected until a replacement is provisioned, which takes minutes. By default, no replacement is triggered at all, because the health timeout of the [firewall-controller-manager](https://github.com/metal-stack/firewall-controller-manager) (FCM) is disabled.
 
 Running a second firewall does not work today: both announce the same routes with the same path length, the two directions of a connection may pass different firewalls, and a stateful firewall drops connections it has only seen one half of.
 
-This proposal covers [releases#263](https://github.com/metal-stack/releases/issues/263):
+This proposal adds a second firewall in standby, see [releases#263](https://github.com/metal-stack/releases/issues/263):
 
-1. **Active/passive** as first stage. The fabric performs the failover based on the BGP path length (_firewall distance_), without FCM or any other central component.
-2. **Active/active** as second stage and opt-in. Each connection belongs to one of two _slots_, each with its own static outgoing IP. Firewalls pass packets of the other slot to their peer.
-3. **No connection state synchronization.** Connections survive a failover through the midstream pickup of the Linux connection tracking.
-4. **Shorter BGP timers on the firewalls** to detect silent failures within about three seconds. **BFD** can reduce this to about one second and follows as a later, optional step.
+1. **Failover by the fabric.** One firewall carries all traffic, the other one is ready to take over. The switches choose the firewall based on the BGP path length (_firewall distance_), without FCM or any other central component.
+2. **No connection state synchronization.** Connections survive a failover through the midstream pickup of the Linux connection tracking.
+3. **Shorter BGP timers on the firewalls** to detect silent failures within about three seconds. **BFD** can reduce this to about one second and follows as a later, optional step.
 
-All measurements were made in [labs](#appendix-lab-setup) without real switches and need to be confirmed on real hardware. Stage 1 was implemented and tested end-to-end in the mini-lab, see [results](#results-in-the-mini-lab).
+Distributing the traffic over several active firewalls is not part of this proposal.
+
+All measurements were made in [labs](#appendix-lab-setup) without real switches and need to be confirmed on real hardware. The proposal was implemented and tested end-to-end in the mini-lab, see [results](#results-in-the-mini-lab).
 
 ## Current State
 
-The FCM already assigns distances ([firewall-controller-manager#24](https://github.com/metal-stack/firewall-controller-manager/pull/24)): `0` for the active firewall, `1` and `2` for standbys, `3` for a new set during a rolling update. They never reach the network, because the remaining work is still open:
+The FCM already assigns distances ([firewall-controller-manager#24](https://github.com/metal-stack/firewall-controller-manager/pull/24)): `0` for the active firewall, `1` and `2` for standbys, `3` for a new set during a rolling update. They never reach the network, because the remaining work was not finished:
 
 | Pull Request | Assessment |
 | :--- | :--- |
@@ -94,14 +95,11 @@ One rolling update got stuck, because the leaf switches rejected the routes of t
 
 ### Why No State Synchronization
 
-We evaluated `conntrackd`:
+We evaluated `conntrackd`. It works for a failover and additionally saves connections on which the other side sends first and those with SNAT ports that are not preserved (all 40 survived in each case).
 
-- **Active/active**: unsuitable. The state arrives later than the next packet of the handshake. With a server response time below 0.1 ms, 0 of 6 incoming connections were usable. With 1 ms and more, all were usable, but took about one second each.
-- **Failover**: works. It additionally saves connections on which the other side sends first and those with SNAT ports that are not preserved (all 40 survived in each case).
+The benefit does not justify another daemon to operate, a protected channel between the firewalls, and replicated connections that bypass changed policies. It can be added later if long-lived connections without keepalives or outgoing UDP traffic require it.
 
-The benefit does not justify another daemon to operate, a protected channel between the firewalls, and replicated connections that bypass changed policies. It can be added later for failover if long-lived connections without keepalives or outgoing UDP traffic require it.
-
-## Stage 1: Active/Passive
+## Design
 
 The active firewall announces the shortest path and attracts all traffic. The standby is completely configured and announces the same routes with a longer path. If the active firewall fails, nothing has to be promoted.
 
@@ -165,83 +163,24 @@ Every change of the distance reloads FRR. The reload of the `frr.service` restar
 - **Suricata** ignores connections without handshake by default, `stream.midstream` must be enabled.
 - **DNS based policies** (`toFQDNs`): the IP sets are only read from the `fqdnstate` ConfigMap at startup. Every firewall has to merge the entries of the others regularly and before writing, so none get lost. Addresses resolved in the last seconds before a failover may be missing until the next reconciliation.
 
-## Stage 2: Active/Active
-
-With the same distance on both firewalls, ECMP distributes connections over both. For **outgoing** connections this is sufficient, as responses are addressed to the distinct IP of one firewall. **Incoming** connections fail: exit and leaf switches choose a firewall independently, so the response may take the other one.
-
-| Option for incoming connections | Assessment |
-| :--- | :--- |
-| Slots | **Proposed** |
-| ECMP only | Works only with a symmetric hash and the same seed and next hop order on all switches (40 of 40). With different seeds, 20 to 24 of 40 connections worked, with reversed next hops none. The [SONiC hash design](https://github.com/sonic-net/SONiC/blob/master/doc/hash/hash-design.md) mentions no symmetric hash. |
-| Midstream pickup | Never adopts a SYN-ACK. If it is explicitly allowed, the ACK of the client fails at the first firewall (0 of 8). |
-| State synchronization | Too slow, see [above](#why-no-state-synchronization). |
-| Stateless filtering of incoming connections | Works without detour (40 of 40) and is the **fallback**. Only checks addresses, ports and flags, so a compromised worker can send arbitrary ACK or UDP packets from open service ports. |
-| SNAT to an address of the firewall | Services lose the client IP. |
-
-### Slots
-
-A slot consists of one half of all remote addresses, one static outgoing IP per external network, and an owner. Both firewalls calculate the slot from the remote address, so both directions of a connection belong to the same slot:
-
-```text
-chain prerouting_slot {
-  type filter hook prerouting priority raw; policy accept;
-  iifname "vlan3981"   meta mark set jhash ip daddr mod 2 seed 0x2a offset 1
-  iifname "vlan104009" meta mark set jhash ip saddr mod 2 seed 0x2a offset 1
-  # only while the peer is alive, 2 is the slot of the peer
-  meta mark 2 notrack
-}
-```
-
-Packets of the own slot are handled as usual. Packets of the other slot are routed to the peer (`ip rule fwmark 2`), which applies the complete rule set:
-
-```text
-request:   client ──> exit switch ──> firewall 1 (owner) ──────────────> worker
-response:  worker ──> leaf switch ──> firewall 2 ──> firewall 1 (owner) ──> client
-```
-
-ECMP still distributes the load, the hash only determines the owner. `symhash` cannot be used, because the kernel calculates it with a random key per host.
-
-The outgoing IP is selected by the slot as well. Both IPs are configured on both firewalls, the owner announces its IP with distance `0`, the peer with `1`. This keeps the outgoing IP stable when the number of firewalls changes. With ECMP only, 19 of 40 outgoing connections were reset when a second firewall joined, with slots none.
-
-### Failover of a Slot
-
-The routes of the failed firewall are withdrawn. The firewall-controller of the remaining one notices the missing route to its peer, removes the rule for passing on packets, and handles both slots. As outgoing IP and port stay the same, connections are adopted in both directions: all 40 incoming and all 40 outgoing connections survived the failure and the return of a firewall. After its return, the firewall takes back its slot.
-
-### Allocation of the IPs
-
-Without `egressRules`, the GEPM allocates two static IPs per external network with SNAT and tags them with the existing egress tag and the slot. They are shown in the `InfrastructureStatus`, are not changed by rolling updates and are released with the cluster. With `egressRules`, at least two IPs are required.
-
-### Limits
-
-- **Takeover depends on the firewall-controller** of the remaining firewall. Until it removes the rule, packets of the failed slot are lost. It must react to route changes from the kernel instead of polling, and check the peer when it starts.
-- **Throughput** increases only by about a third, as half of the packets take the detour. One firewall must still be able to carry the full load. Using slots only for incoming connections would avoid the detour for outgoing ones, but reset them when a firewall fails, returns or is replaced.
-- **Distribution** is uneven if most traffic comes from one address, for example a proxy.
-- **ICMP errors** come from routers and may reach the wrong firewall. This has to be solved for path MTU discovery, for example by using the address in the embedded packet.
-- **`toFQDNs`** cannot be used until the firewalls exchange the DNS state directly, as the ConfigMap is too slow.
-- **Traffic between external networks** (DMZ) needs a defined remote side.
-- **Suricata** must only inspect packets of the own slot.
-- The policy route to the peer was not tested with VRFs and EVPN.
-
 ## API Changes
 
 ```yaml
 apiVersion: metal.provider.extensions.gardener.cloud/v1alpha1
 kind: InfrastructureConfig
 firewall:
-  replicas: 2         # new: 1 (default) or 2
-  mode: ActiveActive  # new: ActivePassive (default) or ActiveActive
-  egressRules:        # optional
+  replicas: 2   # new: 1 (default) or 2
+  egressRules:  # optional, shared by both firewalls
     - networkID: internet
-      ips: [203.0.113.10, 203.0.113.11]
+      ips: [203.0.113.10]
 ```
 
-The `FirewallDeployment` gets the field `mode` and the `Firewall` the field `slot`. Cluster API uses the `FirewallDeployment` directly once [MEP-16](../MEP16/README.md) is implemented. The metal-apiserver is not changed.
+The `FirewallDeployment` already has the field `replicas`. Cluster API uses the `FirewallDeployment` directly once [MEP-16](../MEP16/README.md) is implemented. The metal-apiserver is not changed.
 
 ## Impact on Users
 
 - High availability is opt-in and requires a second machine.
 - Clusters with one firewall benefit from shorter interruptions during rolling updates and resets instead of hanging connections.
-- Active/active requires two additional public IPv4 addresses per external network. Enabling it changes the outgoing IPs, unless they are provided as `egressRules`.
 - Outgoing UDP traffic may get a new mapping after a failover.
 - Accepting packets outside of the TCP window (`nf_conntrack_tcp_be_liberal`) applies to all firewalls.
 - `replicas: 2` must be rejected for firewall images without support for the distance.
@@ -251,24 +190,20 @@ The `FirewallDeployment` gets the field `mode` and the `Firewall` the field `slo
 1. **Distance**: port the pull requests, export route map, assignment and rolling update in the FCM. The os-installer has to be released first, followed by metal-hammer, firewall-controller and metal-images, then FCM and GEPM.
 2. **Connections**: reset rule, SNAT without `random`, Suricata, FQDN state.
 3. **Detection**: BGP timers and health check.
-4. **Release of active/passive**: `replicas` in GEPM, documentation, automated failover test in the mini-lab.
-5. **Proof of concept for active/active**: slots with VRFs and EVPN, ICMP errors, duration of the takeover (also with a stopped firewall-controller), throughput, comparison with stateless filtering.
-6. **Active/active**: slots in firewall-controller and FCM, IP allocation in GEPM, exchange of the FQDN state.
-7. **BFD** (optional, independent of active/active): start of `bfdd` on SONiC, activation per partition in metal-core.
+4. **Release**: `replicas` in GEPM, documentation, automated failover test in the mini-lab.
+5. **BFD** (optional): start of `bfdd` on SONiC, activation per partition in metal-core.
 
-Non-goals are more than two active firewalls and failover between partitions or zones.
+Non-goals are more than one active firewall and failover between partitions or zones.
 
 ## Open Questions
 
-- Should clusters with active/passive get a shared static IP automatically, so that outgoing connections survive?
-- Are two additional public IPv4 addresses per cluster and external network acceptable?
+- Should clusters with two firewalls get a shared static IP automatically, so that outgoing connections survive?
 - Can `random` be removed for clusters with a high connection rate?
 - Do flowtables ([firewall-controller#158](https://github.com/metal-stack/firewall-controller/pull/158)) work with the failover, if this is picked up again?
 
 ## Appendix: Lab Setup
 
-- **Mini-lab**: flavor `gardener_ha` with five virtual machines, two leaf switches with the community version of SONiC, Gardener 1.150 and Kubernetes 1.34. All components of stage 1 were built from local branches. A frozen firewall was simulated by pausing its virtual machine. Both switches are in the same rack, so rack spreading was not tested. UDP, IPv6, policies with `toFQDNs` and real network interfaces were not tested either.
+- **Mini-lab**: flavor `gardener_ha` with five virtual machines, two leaf switches with the community version of SONiC, Gardener 1.150 and Kubernetes 1.34. All components were built from local branches. A frozen firewall was simulated by pausing its virtual machine. Both switches are in the same rack, so rack spreading was not tested. UDP, IPv6, policies with `toFQDNs` and real network interfaces were not tested either.
 
 - **Connections** (Linux 7.3.9, nftables 1.1.7, conntrackd 1.4.8): client, server and two firewalls in network namespaces, with rules modelled after the firewall-controller. Failures, route changes and rule changes were scripted, so the results exclude the detection time. Unless stated otherwise, the opening side sent first. A connection counts as hanging if nothing was received within 8 to 12 seconds. Only TCP over IPv4 was tested. A returning firewall still had its old connection table.
-- **ECMP**: multipath routes with a hash over addresses and ports. Different switches were simulated with different hash seeds. The hash of Linux is symmetric, an asymmetric one was not tested.
 - **Routing** (FRR 10.4.1): two routers connected to both firewalls with unnumbered eBGP and `frr defaults datacenter`, without EVPN. The announcement of the distance was tested separately with EVPN, VRFs and VXLAN on one leaf modelled after the metal-core configuration. The value is the longest gap between responses to UDP probes sent every 10 ms.
