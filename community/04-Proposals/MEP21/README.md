@@ -1,14 +1,14 @@
 ---
-slug: /MEP-20-network-peering
-title: MEP-20
-sidebar_position: 20
+slug: /MEP-21-network-peering-within-a-partition
+title: MEP-21
+sidebar_position: 21
 ---
 
-# Network Peering
+# Network Peering Within a Partition
 
 ## **Summary**
 
-This MEP proposes a **Network Peering** feature for `metal-stack` to enable direct routing between private networks of a project, shared networks, and external networks without traversing a firewall. This enhances flexibility for east-west traffic and firewall-less deployments while maintaining security constraints.
+This MEP proposes a **Network Peering** feature for `metal-stack` to enable direct routing between a private network and another network of the same partition without traversing a firewall. The main use case is direct access to storage.
 
 This proposal connects **different networks within one partition**. Connecting the private networks of a cluster across partitions is covered by MEP-19 (Zone-Redundant Clusters), a second firewall within a partition by MEP-24 (Active/Passive Firewalls).
 
@@ -16,15 +16,14 @@ This proposal connects **different networks within one partition**. Connecting t
 
 Private networks in `metal-stack` are isolated in **VRFs (Virtual Routing and Forwarding)**, ensuring multi-tenancy and security. Access to other networks is controlled by firewalls, which may introduce unnecessary overhead in certain scenarios:
 
-1. **Direct Storage Access**
-    - There is already the feature of **shared networks** that can be used in cases where traffic should only pass one firewall btw source and destination.
-    - With this new feature firewall traversal could be eliminated completely.
+1. **Direct Storage Access** (main use case)
+    - Storage traffic does not load the firewall anymore, so the throughput is not limited by it.
+    - Pods keep their storage if the firewall fails. This is also useful for clusters in several partitions (MEP-19), which have a single firewall per partition by default.
+    - [Shared networks](../MEP5/README.md) already reduce the path to one firewall. With this feature, the firewall traversal is eliminated completely.
 2. **Cluster-to-Cluster Communication**
-    - Enable direct routing between private networks (e.g., Kubernetes clusters) without firewall intervention.
-3. **Firewall-Less Deployments**
-    - Directly expose internet-facing services (e.g., IPv6 nodes) without a firewall.
-4. **Enterprise/ISP Peering**
-    - (Optional) Allow peering with external networks (e.g., corporate networks, ISPs).
+    - Enable direct routing between private networks (e.g., Kubernetes clusters) of a project without firewall intervention.
+
+Peering with external networks is not part of the first version, see [Later](#later).
 
 ### **Current Limitations**
 
@@ -37,13 +36,13 @@ Introduce a **Network Peering** mechanism that allows controlled routing between
 
 - Private networks within the **same project**.
 - Private networks and **shared private networks**.
-- Private networks and **external networks** (e.g., internet, enterprise networks).
 
 ### **Constraints**
 
 - **No cross-project peering** (security boundary).
 - **No transitive peering** (peering must be explicitly configured).
 - **No peering across partitions** (see MEP-19).
+- **No overlapping prefixes** between networks that are peered with the same network. Since [MEP-4](../MEP4/README.md), private networks of different projects may overlap. They cannot be peered with the same shared network then, because its VRF would contain the same prefix twice.
 
 ## **Design**
 
@@ -59,16 +58,6 @@ metadata:
 spec:
   network1: privnet1-id
   network2: storage-id
-  peeringType: local  # local for peering VRFs at leaf switches, external for peering a with an external peer
-  # Optional: BGP peering for external peering
-  bgp:
-    local:
-        as: 65000
-        cidr: 172.16.0.1/30
-        port: "Ethernet0@exit01" 
-    remote:
-        as: 65001
-        cidr: 172.16.0.2/30
 ```
 
 ### **2. CLI Commands**
@@ -79,18 +68,6 @@ metalctl network peering create --network1 privnet1 --network2 privnet2
 
 # Create a peering between a private and shared network
 metalctl network peering create --network1 privnet1 --network2 storage
-
-# Create a peering between a private network and the internet
-metalctl network peering create --network1 privnet1 --network2 internet
-
-# (Optional) BGP peering with an external network
-metalctl network peering create \
-  --network1 internet \
-  --localAs 65000 \
-  --localCidr 172.16.0.1 \
-  --localPort Ethernet0@exit01 \
-  --remoteAs 65001 \
-  --remoteCidr 172.16.0.2
 ```
 
 ### **3. Implementation in `metal-core`**
@@ -98,17 +75,29 @@ metalctl network peering create \
 - **VRF Route Exchange**: Configure route exchange between VRFs on the leaf switches.
 - **Security Policies**: Ensure no cross-project leaks.
 
-### **4. Auto-Peering (Optional)**
+### **4. Security**
 
-- If a project has the label `auto-peer: "true"`, all its private networks can peer with each other.
-- Requires additional validation to prevent misconfigurations.
+Peered traffic does not pass the firewall, so **none of its rules apply** and the traffic does not appear in its logs. The consequences are:
+
+- The storage system has to authenticate its clients itself and must separate the tenants. It must not rely on the network or on source IPs only.
+- Only the prefixes of the two peered networks are exchanged. A project must not reach the private network of another project through a shared network.
+- Traffic between two peered clusters can only be restricted on the machines, for example with network policies.
+- Peering is an explicit decision. Without it, all traffic to other networks passes the firewall as today.
+
+## **Later**
+
+These extensions raise separate security questions and are not part of the first version:
+
+- **Internet access without a firewall**, for example for IPv6 nodes. The machines would be exposed without any filtering in the network.
+- **BGP peering with external networks**, such as enterprise networks or ISPs. This requires configuration of the exit switches and filters for the routes of the remote side.
+- **Auto-peering** of all private networks of a project with the label `auto-peer: "true"`. Networks of a project are often separated on purpose.
 
 ## **Impact**
 
 ### **Positive**
 
 - **Performance**: Reduces latency for east-west traffic.
-- **Flexibility**: Enables new deployment models (e.g., firewall-less clusters).
+- **Flexibility**: Enables new deployment models (e.g., storage access independent of the firewall).
 
 ### **Negative**
 
@@ -120,14 +109,6 @@ metalctl network peering create \
 
 1. **Phase 1**: Add `Peering` entity to `metal-api` and `metalctl`.
 2. **Phase 2**: Implement VRF route exchange in `metal-core`.
-3. **Phase 3**: Add auto-peering (optional).
-4. **Phase 4**: Support external BGP peering (if approved).
-
-## **References**
-
-- [Shared Networks MEP](https://github.com/metal-stack/metal-stack/blob/main/docs/meps/MEP-XXXX-shared-networks.md)
-- [VRF Isolation in metal-stack](https://docs.metal-stack.io/stable/architecture/networking/)
-- [BGP Peering Best Practices](https://tools.ietf.org/html/rfc7938)
 
 ## **Conclusion**
 
