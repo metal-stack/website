@@ -6,140 +6,170 @@ sidebar_position: 21
 
 # Network Peering Within a Partition
 
-## **Summary**
+## Summary
 
-This MEP proposes a **Network Peering** feature for `metal-stack` to enable direct routing between a private network and another network of the same partition without traversing a firewall. The main use case is direct access to storage.
+This proposal allows machines in a private network to reach another network of the same partition directly, without passing a firewall. The main use case is direct access to storage. External networks, such as the internet, can be connected in the same way.
+
+A direct connection needs the consent of both sides, which is expressed with one label on each network:
+
+1. The owner of a network **marks it as eligible** for direct connections.
+2. The private network of the consumer **lists the networks** it wants to be connected with.
+
+The network entity gets no new fields, and no new entity is introduced.
 
 This proposal connects **different networks within one partition**. Connecting the private networks of a cluster across partitions is covered by MEP-19 (Zone-Redundant Clusters), a second firewall within a partition by MEP-24 (Active/Passive Firewalls).
 
-## **Motivation**
+## Current State
 
-Private networks in `metal-stack` are isolated in **VRFs (Virtual Routing and Forwarding)**, ensuring multi-tenancy and security. Access to other networks is controlled by firewalls, which may introduce unnecessary overhead in certain scenarios:
+Every private network has its own VRF. Other networks are only reachable through a firewall that is connected to both. There is no direct routing between VRFs on the switches. [Shared networks](../MEP5/README.md) reduce the path to a single firewall, but do not avoid it.
 
-1. **Direct Storage Access** (main use case)
-    - Storage traffic does not load the firewall anymore, so the throughput is not limited by it.
-    - Pods keep their storage if the firewall fails. This is also useful for clusters in several partitions (MEP-19), which have a single firewall per partition by default.
-    - [Shared networks](../MEP5/README.md) already reduce the path to one firewall. With this feature, the firewall traversal is eliminated completely.
-2. **Cluster-to-Cluster Communication**
-    - Enable direct routing between private networks (e.g., Kubernetes clusters) of a project without firewall intervention.
+## Motivation
 
-Peering with external networks is not part of the first version, see [Later](#later).
+1. **Direct access to storage** (main use case)
+   - The throughput is not limited by the firewall, and storage traffic does not load it.
+   - Pods keep their storage if the firewall fails. This is also useful for clusters in several partitions (MEP-19), which have a single firewall per partition by default.
+2. **Direct access to external networks**
+   - Machines with public addresses can use the internet without a firewall, for example IPv6 nodes or services that filter the traffic themselves.
+   - The same applies to other external networks, for example the network of a data center.
+3. **Communication between clusters** of the same project without a firewall.
 
-### **Current Limitations**
+## Design
 
-- All inter-network traffic must pass through a firewall.
-- No native support for direct VRF-to-VRF routing.
-
-## **Proposal**
-
-Introduce a **Network Peering** mechanism that allows controlled routing between:
-
-- Private networks within the **same project**.
-- Private networks and **shared private networks**.
-
-### **Constraints**
-
-- **No cross-project peering** (security boundary), except with shared networks whose owner allows it.
-- **No transitive peering** (peering must be explicitly configured).
-- **No peering across partitions** (see MEP-19).
-- **No overlapping prefixes** between networks that are peered with the same network. Since [MEP-4](../MEP4/README.md), private networks of different projects may overlap. They cannot be peered with the same shared network then, because its VRF would contain the same prefix twice.
-
-## **Design**
-
-### **1. New Fields on the Network**
-
-No new entity is required. A peering with a shared network needs the **consent of both sides**, which is expressed by one field on each network:
+### Labels
 
 ```yaml
-# Shared network: the owner allows direct access for selected projects
+# Shared storage network: marked as eligible by its owner
 id: storage
 type: child-shared
 partition: fra-a
 project: 7a1c1f0e-3a55-4f0c-9d5b-2f6f0f3e8a11
-allowed_peering_projects:   # new, empty by default
-  - 0f89286d-0429-4209-a8a9-8612befbff97
+labels:
+  network.metal-stack.io/direct-connection-allowed: "true"
 ---
-# Private network of a cluster: opts in to direct access
+# Internet: marked as eligible by the operator
+id: internet
+type: external
+nat_type: ipv4-masq
+labels:
+  network.metal-stack.io/direct-connection-allowed: "true"
+---
+# Private network of a cluster: lists the networks to connect with
 id: privnet1
 type: child
 partition: fra-a
 project: 0f89286d-0429-4209-a8a9-8612befbff97
-peered_networks:            # new, empty by default
-  - storage
+labels:
+  network.metal-stack.io/direct-connections: "storage;internet"
 ```
 
-| Shared network allows the project | Private network opts in | Result |
-| :--- | :--- | :--- |
-| no | no | access only through the firewall, as today |
-| yes | no | access only through the firewall, as today |
-| no | yes | rejected by the metal-apiserver |
-| yes | yes | direct access |
-
-- **The owner of the shared network decides who gets direct access.** Only users who may edit networks in the project of the shared network can change `allowed_peering_projects`. The type `child-shared` alone is not sufficient, because it only permits the use through a firewall.
-- **The cluster decides whether it uses it.** Only users who may edit networks in the project of the cluster can change `peered_networks`. The permission of the owner alone changes nothing.
-- **Both sides can end the peering at any time.** If the owner withdraws the permission, the routes are removed. The entry in `peered_networks` remains without effect, and the API shows that the peering is not active.
-- **Private networks of the same project** have the same owner, so it is sufficient to configure `peered_networks` on one of them.
-- Both networks must be in the same partition. Routes are always exchanged in both directions.
-- A network cannot be deleted while others are peered with it.
-
-With Gardener, the user opts in per cluster in the `InfrastructureConfig`, and the gardener-extension-provider-metal sets `peered_networks` on the private network of the cluster.
-
-Labels would be possible as well, but a wrong value would be ignored silently. Because peering bypasses the firewall, it should be validated by the API.
-
-### **2. CLI Commands**
+Networks are separated by a semicolon, because `metalctl` already uses the comma to separate labels. The value of a label is limited to 256 characters, which is sufficient for six networks with a UUID as ID.
 
 ```bash
-# Allow a project to access a shared network directly (owner of the shared network)
-metalctl network update storage --allowed-peering-projects 0f89286d-0429-4209-a8a9-8612befbff97
-
-# Create a private network that is peered with a shared network
-metalctl network allocate --name privnet1 --partition fra-a --peered-networks storage
-
-# Change the peerings of an existing network
-metalctl network update privnet1 --peered-networks storage,privnet2
+metalctl network allocate --name privnet1 --partition fra-a --project 0f89286d-0429-4209-a8a9-8612befbff97 \
+  --labels "network.metal-stack.io/direct-connections=storage;internet"
 ```
 
-### **3. Implementation in `metal-core`**
+### Consent of Both Sides
 
-- **VRF Route Exchange**: Configure route exchange between VRFs on the leaf switches. The metal-apiserver has to provide the peered VRFs and their prefixes together with the configuration of the switch ports.
-- **Security Policies**: Ensure no cross-project leaks.
+| Network is eligible | Private network lists it | Result |
+| :--- | :--- | :--- |
+| no | no | access only through a firewall, as today |
+| yes | no | access only through a firewall, as today |
+| no | yes | access only through a firewall, as today |
+| yes | yes | direct connection |
 
-### **4. Security**
+Who can set the label of an eligible network, and who can connect to it, depends on its type:
 
-Peered traffic does not pass the firewall, so **none of its rules apply** and the traffic does not appear in its logs. The consequences are:
+| Type | Marked by | Can be connected by |
+| :--- | :--- | :--- |
+| `child-shared`, e.g. storage | users who may edit networks in the project of the shared network | private networks of all projects |
+| `external`, e.g. internet | the operator | private networks of all projects, or only of its own project if the network belongs to one |
+| `child` | users who may edit networks in the project | private networks of the same project |
 
-- The storage system has to authenticate its clients itself and must separate the tenants. It must not rely on the network or on source IPs only.
-- Only the prefixes of the two peered networks are exchanged. A project must not reach the private network of another project through a shared network.
-- Traffic between two peered clusters can only be restricted on the machines, for example with network policies.
-- Machines in the shared network can also open connections to the nodes of the cluster, because routes cannot restrict the direction. The cluster accepts this by opting in.
-- Peering is an explicit decision of both sides. Without it, all traffic to other networks passes the firewall as today.
+- **The mark applies to every project that may use the network.** There is no list of allowed projects. An owner who wants to give access to selected projects only must not mark the network, or has to restrict the access in the connected service.
+- **The consumer decides for itself.** The mark alone changes nothing for existing private networks.
+- **Both sides can end the connection at any time** by removing their label. If the owner removes the mark, the connections of all consumers end.
+- Other network types (`underlay`, `super`, `super-namespaced`) cannot be connected.
 
-## **Later**
+With Gardener, the user lists the networks in the `InfrastructureConfig`, and the gardener-extension-provider-metal sets the label on the private network of the cluster.
 
-These extensions raise separate security questions and are not part of the first version:
+### Evaluation of the Labels
 
-- **Internet access without a firewall**, for example for IPv6 nodes. The machines would be exposed without any filtering in the network.
-- **BGP peering with external networks**, such as enterprise networks or ISPs. This requires parameters per peering, for which a separate entity can be introduced then, configuration of the exit switches and filters for the routes of the remote side.
-- **Auto-peering** of all private networks of a project with the label `auto-peer: "true"`. Networks of a project are often separated on purpose.
+The metal-apiserver evaluates the labels when it generates the configuration of the switches. An entry is ignored if
 
-## **Impact**
+- the network does not exist, is not marked or must not be used by the project,
+- the network belongs to another partition, or
+- its prefixes overlap with those of the private network.
 
-### **Positive**
+If an entry is ignored, the traffic takes the path through the firewall as today. So, a mistake never opens a connection. Because labels are not validated when they are set, ignored entries have to be visible to the user, see [Open Questions](#open-questions).
 
-- **Performance**: Reduces latency for east-west traffic.
-- **Flexibility**: Enables new deployment models (e.g., storage access independent of the firewall).
+**Overlapping consumers:** since [MEP-4](../MEP4/README.md), private networks of different projects may have the same prefixes. Only one of them can be connected with the same network, because its VRF would contain the prefix twice. The network that was created first is connected, the other one is ignored.
 
-### **Negative**
+### Routing
 
-- **Complexity**: Adds a new configuration option.
-- **Security Risks**: Misconfigurations could expose networks.
-- **Operational Overhead**: Requires monitoring for route leaks.
+metal-core exchanges the routes between the two VRFs on the leaf switches. The VRF of the connected network has to be configured on every leaf switch with machines of the private network.
 
-## **Implementation Plan**
+| Direction | Exchanged routes |
+| :--- | :--- |
+| Connected network to private network | its prefixes. For external networks, also its destination prefixes, for example the default route of the internet |
+| Private network to connected network | its prefixes and the IPs that the project has allocated in the connected network |
 
-1. **Phase 1**: Add the fields `peered_networks` and `allowed_peering_projects` to the metal-apiserver and `metalctl`.
-2. **Phase 2**: Implement VRF route exchange in `metal-core`.
+- **No transitive connections:** only routes that belong to one of the two networks are exchanged, never routes that were learned from a third one. Two private networks do not reach each other because both are connected with the same storage.
+- **No address translation:** switches do not translate addresses. If the external network has the NAT type `ipv4-masq`, private IPv4 prefixes are not exchanged. IPv6 prefixes are only exchanged with the internet if they are globally routable.
 
-## **Alternatives**
+### Direct Connection to the Internet
 
-- **Separate `Peering` entity**: only useful if a peering has properties or a lifecycle of its own, for example BGP parameters or a workflow in which projects request access and the owner approves it. Neither is part of this proposal. The consent of both sides does not need it.
+Because of the missing address translation, a machine can only use the internet directly with
+
+- a globally routable IPv6 address from the prefix of its private network, or
+- an IP that was allocated in the external network and is announced by the machine.
+
+Machines that only have a private IPv4 address still need a firewall for the internet.
+
+### Direct Connection and Firewall
+
+A private network can use both, for example a direct connection to the storage and a firewall for the internet. For each connected network, **the direct path has to be preferred in both directions**. If the two directions of a connection use different paths, the stateful firewall drops the packets.
+
+- The firewall should not be connected to a network that is connected directly.
+- A direct connection to the internet provides a default route. It therefore replaces the firewall for all destinations without a more specific route, and service IPs should not be announced through the firewall anymore.
+- Existing connections break when the path changes.
+
+## Security
+
+Direct traffic does not pass a firewall. **None of its rules apply, and the traffic does not appear in its logs.**
+
+- **Storage:** every project can connect to an eligible network. The storage system has to authenticate its clients and separate the tenants itself. It must not rely on the network or on source IPs.
+- **Internet:** machines are exposed without any filtering in the network. Every open port of a machine with a public address is reachable, including SSH and the kubelet. They have to be protected on the machine itself, before the network is listed in the label.
+- **Both directions are open:** machines in the connected network can also open connections to the private network, because routes cannot restrict the direction.
+- **Permissions:** everyone who may edit a private network can bypass its firewall. If this is not acceptable, the operator must not mark external networks.
+
+## Required Changes
+
+| Component | Change |
+| :--- | :--- |
+| metal-apiserver | evaluate the labels, provide the connected VRFs and their prefixes to metal-core. The network entity remains unchanged, but the switch configuration for metal-core has to be extended |
+| metal-core | route exchange between VRFs, VRFs of connected networks on the leaf switches |
+| gardener-extension-provider-metal | list of connected networks in the `InfrastructureConfig`, sets the label |
+| metalctl | none, labels are already supported |
+
+Existing networks have none of the labels, so nothing changes for them.
+
+## Roadmap
+
+1. **Storage:** labels, evaluation and route exchange for `child-shared` and `child` networks.
+2. **External networks:** destination prefixes, NAT type and the default route.
+3. **Gardener:** support in the gardener-extension-provider-metal.
+
+BGP sessions with external peers, such as the network of an enterprise or an ISP, are not part of this proposal. These are still configured by the operator on the exit switches.
+
+## Open Questions
+
+- How does a user see that an entry of the label was ignored? Without a new field, the options are an event, a log message or the rejection of invalid values when the label is set.
+- Does the direct path always win over the path through a firewall that is connected to the same network? This has to be verified in a lab, for both directions.
+- How many connected networks and routes can the leaf switches handle, in particular with networks that are used by many projects?
+
+## Alternatives
+
+- **New fields on the network** instead of labels: they could be validated by the API, but require a change of the network entity. Labels are sufficient, because invalid entries are ignored and have no effect.
+- **List of allowed projects** on the eligible network: gives the owner more control, but has to be maintained for each project.
+- **Separate `Peering` entity**: only useful if a connection has properties or a lifecycle of its own.
