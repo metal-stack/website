@@ -203,6 +203,8 @@ firewall:
       ips: [203.0.113.10]
 ```
 
+`replicas` counts per partition. A cluster has only one partition today. If it is distributed over several partitions in the future (MEP-19, Zone-Redundant Clusters), each of them has its own firewalls with independent distances.
+
 The operator configures the [distance step](#distance-step) in the `CloudProfile`:
 
 ```yaml
@@ -235,7 +237,7 @@ The `FirewallDeployment` already has the field `replicas`. Cluster API uses the 
 3. **Detection**: BGP timers and health check.
 4. **Release**: `replicas` in GEPM, documentation, automated failover test in the mini-lab.
 
-Non-goals are more than one active firewall and failover between partitions or zones.
+Non-goals are more than one active firewall and failover between partitions or zones. The loss of a whole partition is covered by MEP-19.
 
 ## Open Questions
 
