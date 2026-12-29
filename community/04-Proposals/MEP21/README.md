@@ -115,6 +115,8 @@ The routes are only exchanged on the leaf switches with machines of the private 
 
 The imported routes must not be announced again in the VRF of the private network. Otherwise, every one of these leaf switches would attract the traffic of the others.
 
+The storage and the machines of a private network may be connected to different leaf switches. The switch chip then routes from the VRF of the sender into the VXLAN tunnel of the other network. This works with the tested hardware, see [Tests](#appendix-tests).
+
 | Direction | Exchanged routes |
 | :--- | :--- |
 | Peered network to private network | its prefixes. For external networks, also its destination prefixes, for example the default route of the internet |
@@ -162,9 +164,17 @@ Peered traffic does not pass a firewall. **None of its rules apply, and the traf
 
 Existing networks have none of the labels, so nothing changes for them.
 
+### Prerequisite: Reliable Creation and Deletion of VRFs
+
+A peering adds the VRF of the peered network to leaf switches that did not need it before, and removes it again. VRFs are therefore created and deleted more often. The tests showed problems that also occur **without peering** and have to be solved first:
+
+- **Leftovers:** after networks were deleted, VRFs, VLANs and interface entries remained on the switches. A new network with the same VNI was then only connected through one of the two leaf switches.
+- **Crash of `orchagent`:** on one leaf switch, the process crashed while the VRFs of deleted networks were removed. SONiC restarted its services, and the switch was not available for about seven minutes.
+- **FRR 10.3 and newer, part of SONiC 202505:** when a VRF is created or deleted, zebra can assign the VNI of another network to the wrong VLAN interface. That network loses its connections through EVPN until the BGP container is restarted. The first created VXLAN interface is affected, so an unused VXLAN mapping that is created before all others avoids the problem. FRR 9.0.1 does not contain the faulty lookup.
+
 ## Roadmap
 
-1. **Verification:** test the route exchange with SONiC and on a real switch.
+1. **Prerequisite:** creation and deletion of VRFs work reliably.
 2. **Storage:** labels, evaluation and route exchange for `child-shared` and `child` networks.
 3. **External networks:** destination prefixes, NAT type, the default route and the source address on the machines.
 4. **Gardener:** support in the gardener-extension-provider-metal.
@@ -174,7 +184,7 @@ BGP sessions with external peers, such as the network of an enterprise or an ISP
 ## Open Questions
 
 - How does a user see that an entry of the label was ignored? Without a new field, the options are an event, a log message or the rejection of invalid values when the label is set.
-- Can the switch chips route from one VRF into the VXLAN tunnel of another one? This has only been tested with FRR and the Linux kernel.
+- Do other switch models than the tested one route from one VRF into the VXLAN tunnel of another one?
 - FRR 10.3, which is part of SONiC 202505, uses a wrong router MAC after peering if a node has a different MAC in each VRF. The firewalls use the same MAC for all VRFs by configuration. This has to be checked on real firewalls and switches.
 - How many peered networks and routes can the leaf switches handle, in particular with networks that are used by many projects?
 
@@ -186,11 +196,31 @@ BGP sessions with external peers, such as the network of an enterprise or an ISP
 
 ## Appendix: Tests
 
-The route exchange was tested in a virtual lab with FRR 10.3.1 and 10.4.1, two racks, spine and exit switches, a firewall and two clusters of different projects:
+### Routing with FRR
+
+The route exchange was tested in a virtual lab with FRR 9.0.1, 10.3.1 and 10.4.1, two racks, spine and exit switches, a firewall and two clusters of different projects:
 
 - Machines reach the storage directly in both directions, also without a firewall. The direct path is used even if the firewall is connected to the storage network as well.
 - Clusters that peer with the same storage do not reach each other.
 - The storage remains reachable without interruption if the firewall or one leaf switch loses its links.
 - Machines with a public address reach the internet directly and are reachable from it. For outgoing connections, the public address had to be selected explicitly.
 
-**Not tested:** SONiC, switch hardware, IPv6, pod traffic, overlapping prefixes, nodes that hang instead of losing their links, and many peerings.
+### Virtual SONiC
+
+With two virtual leaf switches (SONiC 202505, FRR 10.3), SONiC accepts the configuration and the routes contain the VNI and router MAC of the peered network, down to the ASIC database. Adding and removing the peering repeatedly and restarting the BGP container worked, with the workaround for FRR described above.
+
+### Switch Hardware
+
+Two machines in different private networks were tested on two leaf switches (Accton AS4625-54T with a Broadcom chip, Edgecore SONiC 202211, FRR 9.0.1). The machines are connected with 1 Gbit/s per link:
+
+| Path | Sending | Receiving |
+| :--- | :--- | :--- |
+| Both machines use both links | 1.00 Gbit/s | 0.99 Gbit/s |
+| Only through the VXLAN tunnel between the leaf switches | 1.00 Gbit/s | 0.97 Gbit/s |
+| Both machines on the same leaf switch | 1.00 Gbit/s | 0.99 Gbit/s |
+
+- The switch chip forwards the packets, the CPU of the switch does not see them.
+- Without peering, the machines do not reach each other.
+- If a machine loses one link, the longest interruption is 0.8 seconds and open connections survive.
+
+**Not tested:** IPv6, pod traffic, overlapping prefixes, nodes that hang instead of losing their links, and many peerings. With SONiC and on the hardware, the peering was configured by hand and not by metal-core. The peering with the internet was only tested with FRR, and a firewall next to the peering not on the hardware.
