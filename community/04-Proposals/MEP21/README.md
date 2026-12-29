@@ -168,9 +168,9 @@ Existing networks have none of the labels, so nothing changes for them.
 
 A peering adds the VRF of the peered network to leaf switches that did not need it before, and removes it again. VRFs are therefore created and deleted more often. The tests showed problems that also occur **without peering** and have to be solved first:
 
-- **Leftovers:** after networks were deleted, VRFs, VLANs and interface entries remained on the switches. A new network with the same VNI was then only connected through one of the two leaf switches.
+- **Leftovers:** after networks were deleted, VRFs, VLANs and interface entries remained on the switches. A new network with the same VNI was then only connected through one of the two leaf switches. The interface entries are addressed by the drafts [metal-core#244](https://github.com/metal-stack/metal-core/pull/244) and [metal-core#248](https://github.com/metal-stack/metal-core/pull/248).
 - **Crash of `orchagent`:** on one leaf switch, the process crashed while the VRFs of deleted networks were removed. SONiC restarted its services, and the switch was not available for about seven minutes.
-- **FRR 10.3 and newer, part of SONiC 202505:** when a VRF is created or deleted, zebra can assign the VNI of another network to the wrong VLAN interface. That network loses its connections through EVPN until the BGP container is restarted. The first created VXLAN interface is affected, so an unused VXLAN mapping that is created before all others avoids the problem. FRR 9.0.1 does not contain the faulty lookup.
+- **FRR 10.3, part of SONiC 202505:** when a VRF is created or deleted, zebra can assign the VNI of another network to the wrong VLAN interface. That network loses its connections through EVPN until the BGP container is restarted. The first created VXLAN interface is affected, so an unused VXLAN mapping that is created before all others avoids the problem. FRR 9.0.1 does not contain the faulty lookup. The problem is known ([FRR#23028](https://github.com/FRRouting/frr/issues/23028)) and fixed on the master branch ([FRR#23878](https://github.com/FRRouting/frr/pull/23878)), but the fix has not been backported to FRR 10.3 yet.
 
 ## Roadmap
 
