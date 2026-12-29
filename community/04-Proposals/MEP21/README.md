@@ -111,30 +111,35 @@ If an entry is ignored, the traffic takes the path through the firewall as today
 
 metal-core exchanges the routes between the two VRFs on the leaf switches. The VRF of the peered network has to be configured on every leaf switch with machines of the private network.
 
+The routes are only exchanged on the leaf switches with machines of the private network. These switches announce the routes of their own machines in the VRF of the peered network through EVPN, so the switches of the peered network need no change.
+
+The imported routes must not be announced again in the VRF of the private network. Otherwise, every one of these leaf switches would attract the traffic of the others.
+
 | Direction | Exchanged routes |
 | :--- | :--- |
 | Peered network to private network | its prefixes. For external networks, also its destination prefixes, for example the default route of the internet |
 | Private network to peered network | its prefixes and the IPs that the project has allocated in the peered network |
 
-- **No transitive peering:** only routes that belong to one of the two networks are exchanged, never routes that were learned from a third one. Two private networks do not reach each other because both are peered with the same storage network.
+- **No transitive peering:** only routes that belong to one of the two networks are exchanged, never routes that were learned from a third one. Two private networks that are peered with the same storage network still do not reach each other.
 - **No address translation:** switches do not translate addresses. If the external network has the NAT type `ipv4-masq`, private IPv4 prefixes are not exchanged. IPv6 prefixes are only exchanged with the internet if they are globally routable.
 
 ### Peering with the Internet
 
-Because of the missing address translation, a machine can only use the internet directly with
+Switches do not translate addresses. Therefore, **every machine** in a private network that peers with the internet needs
 
-- a globally routable IPv6 address from the prefix of its private network, or
-- an IP that was allocated in the external network and is announced by the machine.
+- an IP that was allocated in the external network, which is already possible when a machine is created, or
+- a globally routable IPv6 address from the prefix of its private network.
 
-Machines that only have a private IPv4 address still need a firewall for the internet.
+A firewall is then not needed for the internet. **Mixed networks are not supported:** the default route no longer points to the firewall, so machines without a public address lose their internet access. They belong in a separate private network with a firewall.
+
+A machine with a private and a public address uses the private one as source by default, and its connections to the internet fail. The os-installer has to configure that the public address is used, except for destinations in the private network and in peered networks. This also applies to the traffic of pods.
 
 ### Peering and Firewall
 
 A private network can use both, for example a peering with the storage network and a firewall for the internet. For each peered network, **the direct path has to be preferred in both directions**. If the two directions of a connection use different paths, the stateful firewall drops the packets.
 
-- The firewall should not be connected to a network that is peered.
 - A peering with the internet provides a default route. It therefore replaces the firewall for all destinations without a more specific route, and service IPs should not be announced through the firewall anymore.
-- Existing connections break when the path changes.
+- Open connections are reset when a peering is added or removed. New connections work.
 
 ## Security
 
@@ -151,23 +156,26 @@ Peered traffic does not pass a firewall. **None of its rules apply, and the traf
 | :--- | :--- |
 | metal-apiserver | evaluate the labels, provide the peered VRFs and their prefixes to metal-core. The network entity remains unchanged, but the switch configuration for metal-core has to be extended |
 | metal-core | route exchange between VRFs, VRFs of peered networks on the leaf switches |
-| gardener-extension-provider-metal | list of peered networks in the `InfrastructureConfig`, sets the label |
+| os-installer | public source address on machines with an IP from an external network |
+| gardener-extension-provider-metal | list of peered networks in the `InfrastructureConfig`, sets the label. For peering with the internet, workers also have to be allocated in the external network |
 | metalctl | none, labels are already supported |
 
 Existing networks have none of the labels, so nothing changes for them.
 
 ## Roadmap
 
-1. **Storage:** labels, evaluation and route exchange for `child-shared` and `child` networks.
-2. **External networks:** destination prefixes, NAT type and the default route.
-3. **Gardener:** support in the gardener-extension-provider-metal.
+1. **Verification:** test the route exchange with SONiC and on a real switch.
+2. **Storage:** labels, evaluation and route exchange for `child-shared` and `child` networks.
+3. **External networks:** destination prefixes, NAT type, the default route and the source address on the machines.
+4. **Gardener:** support in the gardener-extension-provider-metal.
 
 BGP sessions with external peers, such as the network of an enterprise or an ISP, are not part of this proposal. These are still configured by the operator on the exit switches.
 
 ## Open Questions
 
 - How does a user see that an entry of the label was ignored? Without a new field, the options are an event, a log message or the rejection of invalid values when the label is set.
-- Does the direct path always win over the path through a firewall that is connected to the same network? This has to be verified in a lab, for both directions.
+- Can the switch chips route from one VRF into the VXLAN tunnel of another one? This has only been tested with FRR and the Linux kernel.
+- FRR 10.3, which is part of SONiC 202505, uses a wrong router MAC after peering if a node has a different MAC in each VRF. The firewalls use the same MAC for all VRFs by configuration. This has to be checked on real firewalls and switches.
 - How many peered networks and routes can the leaf switches handle, in particular with networks that are used by many projects?
 
 ## Alternatives
@@ -175,3 +183,14 @@ BGP sessions with external peers, such as the network of an enterprise or an ISP
 - **New fields on the network** instead of labels: they could be validated by the API, but require a change of the network entity. Labels are sufficient, because invalid entries are ignored and have no effect.
 - **List of allowed projects** on the eligible network: gives the owner more control, but has to be maintained for each project.
 - **Separate `Peering` entity**: only useful if a peering has properties or a lifecycle of its own.
+
+## Appendix: Tests
+
+The route exchange was tested in a virtual lab with FRR 10.3.1 and 10.4.1, two racks, spine and exit switches, a firewall and two clusters of different projects:
+
+- Machines reach the storage directly in both directions, also without a firewall. The direct path is used even if the firewall is connected to the storage network as well.
+- Clusters that peer with the same storage do not reach each other.
+- The storage remains reachable without interruption if the firewall or one leaf switch loses its links.
+- Machines with a public address reach the internet directly and are reachable from it. For outgoing connections, the public address had to be selected explicitly.
+
+**Not tested:** SONiC, switch hardware, IPv6, pod traffic, overlapping prefixes, nodes that hang instead of losing their links, and many peerings.
