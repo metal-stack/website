@@ -172,7 +172,7 @@ The FCM violates this rule today. If the active firewall loses its connection to
 
 - **No automatic failback.** A firewall starts with distance `8` after boot and applies the assigned one when rules and IPs are configured. For this, a second FRR configuration is stored that replaces the regular one before FRR starts. The FCM does not promote the standby if only the health check fails, so the firewall takes the traffic back after it was healthy for one minute.
 - **Restart of FRR.** If only FRR restarts, for example because of its watchdog, the boot configuration is active again. The firewall-controller has to notice this and handle it like a reboot. Otherwise, the firewall stays in the background and reports a wrong distance.
-- **Rolling update.** Today, the old set is deleted before the new one gets the shortest distance. New order: new set ready, old set to `8`, new set to `0`, delete old set. Each step waits for confirmation, but at most five minutes, such that a broken firewall can still be replaced.
+- **Rolling update.** Today, the old set is deleted before the new one gets the shortest distance. New order: new set ready, old set to `8`, new set to `0`, delete old set. Each step waits for confirmation, but at most five minutes, such that a broken firewall can still be replaced. If an old firewall does not confirm the distance, or does not support distances at all, it is deleted before the new set gets `0`.
 - **Rack spreading.** The FCM sets placement tags ([MEP-12](../MEP12/README.md)), so both firewalls are placed in different racks if possible.
 
 ### Local Health Check
@@ -223,6 +223,40 @@ GEPM passes the step to the `FirewallDeployment`, from where the FCM hands it ov
 
 The `FirewallDeployment` already has the field `replicas`. Cluster API uses the `FirewallDeployment` directly once [MEP-16](../MEP16/README.md) is implemented. The metal-apiserver is not changed.
 
+## Migration of Existing Clusters
+
+Existing clusters keep a single firewall until `replicas: 2` is set. The firewalls must be replaced once before, because a part of the changes is only applied at the installation: the boot configuration with the longest distance, the fixed reload of FRR and the Suricata option.
+
+### Operator: Prepare the Platform
+
+1. Update the metal-hammer in all partitions, the FCM and GEPM.
+2. Add the new firewall image to the `CloudProfile`, and set `firewallDistanceStep` if the default does not fit the partition.
+3. Add the new firewall-controller as `preview`. Clusters with the version `auto` only use `supported` versions. Otherwise, they would get it at once on their old image. The changed FRR configuration is then reloaded, and the old image restarts FRR two minutes later, which interrupts the traffic for a few seconds.
+4. Classify the version as `supported` when the clusters have the new image. If the short interruption is acceptable, this can be done earlier.
+
+### User: Add a Standby
+
+1. **Update the firewall image and the firewall-controller**, still with one firewall. This is a regular rolling update. The old firewall does not support distances, so it is deleted before the new one becomes active. The interruption is as long as today, and open outgoing connections are lost.
+2. **Set `replicas: 2`.** The FCM adds a standby with distance `1` to the existing set, the active firewall keeps distance `0`. No interruption is expected.
+
+Both steps can also be done at once, the FCM then creates a new set with two firewalls. Separate steps are easier to observe and to revert.
+
+- Each firewall needs a free machine and an ephemeral IP per external network. Rolling updates of a pair temporarily need two further machines instead of one.
+- Without `egressRules`, a failover changes the outgoing IP of the cluster. Allowlists have to contain static IPs from `egressRules`, because the ephemeral IPs change with every replacement.
+- With `egressRules`, connections that were opened before the second step still have a random source port. They do not survive a later failover.
+
+### Safeguards
+
+- GEPM rejects `replicas: 2` if the firewall-controller version does not support distances.
+- The FCM does not add a standby to a firewall that does not support distances. It is added as soon as the firewall-controller was updated.
+- The **firewall image** is not checked, because its version does not tell which changes it contains. If only the firewall-controller was updated, a pair works, but a firewall could attract traffic too early after a reboot, and every change of the distance restarts FRR.
+
+### Going Back
+
+With `replicas: 1`, the FCM deletes the standby and the active firewall keeps the traffic. The firewall-controller must not be downgraded as long as there are two firewalls, which GEPM also rejects.
+
+The migration was not tested as a whole yet. It has to be tested in the mini-lab, starting with a cluster that uses the released versions of all components.
+
 ## Impact on Users
 
 - High availability is opt-in and requires a second machine, which acquires one more ephemeral IP per external network.
@@ -230,14 +264,14 @@ The `FirewallDeployment` already has the field `replicas`. Cluster API uses the 
 - Clusters with one firewall benefit from shorter interruptions during rolling updates and resets instead of hanging connections.
 - Outgoing UDP traffic may get a new mapping after a failover.
 - Accepting packets outside of the TCP window (`nf_conntrack_tcp_be_liberal`) applies to all firewalls.
-- `replicas: 2` must be rejected for firewall images without support for the distance.
+- Existing clusters have to replace their firewall once before they can use a standby, see [above](#migration-of-existing-clusters).
 
 ## Roadmap
 
 1. **Distance**: port the pull requests, export route map, distance step, assignment and rolling update in the FCM. The os-installer and the FCM have to be released first, because the firewall-controller uses the distance step from the API of the FCM. They are followed by metal-hammer, firewall-controller and metal-images, then GEPM.
 2. **Connections**: reset rule, SNAT without `random` for two firewalls, Suricata, FQDN state.
 3. **Detection**: BGP timers and health check.
-4. **Release**: `replicas` in GEPM, documentation, automated failover test in the mini-lab.
+4. **Release**: `replicas` in GEPM, documentation, automated failover and migration test in the mini-lab.
 
 Non-goals are more than one active firewall and failover between partitions or zones. The loss of a whole partition is covered by MEP-19.
 
