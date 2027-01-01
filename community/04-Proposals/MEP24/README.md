@@ -66,7 +66,7 @@ With `nf_conntrack_tcp_loose=1` (kernel default), Linux adopts an established TC
 | Incoming, client sends first | all survive |
 | Outgoing, different IP per firewall (no `egressRules`, stays the default) | all reset. Without the reset rule below, they **hang** if the remote side silently drops unknown packets |
 | Outgoing, same IP, SNAT with `random` (`egressRules`, current configuration) | all reset |
-| Outgoing, same IP, SNAT without `random` (`egressRules`, with this MEP) | all survive, because the source port is preserved. |
+| Outgoing, same IP, SNAT without `random` (`egressRules` and two firewalls, with this MEP) | all survive, because the source port is preserved. |
 
 Consequences:
 
@@ -91,7 +91,7 @@ The active firewall announces the shortest path and attracts all traffic. The st
 | `egressRules` | Outgoing IP | Open outgoing connections after a failover | Change |
 | :--- | :--- | :--- | :--- |
 | not set | ephemeral, different per firewall | are reset | add the reset rule |
-| set | static, shared by both firewalls | survive | remove `random`, announce the IPs with the distance |
+| set | static, shared by both firewalls | survive | remove `random` with two firewalls, announce the IPs with the distance |
 
 This is also how firewalls get their IPs today. `egressRules` only support IPv4. IPv6 connections are translated to the own IP of the firewall, so they are reset in both cases. No static IP is allocated automatically. Clusters that need stable outgoing connections or a fixed outgoing IP, for example for an allowlist, should configure `egressRules`.
 
@@ -108,7 +108,9 @@ The standby has to reach the API server as well, to report its state and to rece
 
 With `egressRules`, both IPs are configured on the same interface, and Linux uses the one that was added first for the connections of the firewall. This is the own IP, because it is configured at boot. It has to be checked that the order cannot change at runtime.
 
-`random` was probably introduced to avoid port clashes. The effect of removing it has to be tested, especially for DNS.
+`random` was introduced because of [firewall-controller#180](https://github.com/metal-stack/firewall-controller/issues/180): without it, the firewall keeps the source port that the node has chosen. If many nodes open many connections to the same backend, they reuse the same port too early, and the backend or a firewall in between drops the new connection. It was added to the base rules in [metal-networker#107](https://github.com/metal-stack-attic/metal-networker/pull/107) and to `egressRules` in [firewall-controller#182](https://github.com/metal-stack/firewall-controller/pull/182).
+
+Therefore, `random` is only removed for `egressRules` of clusters with two firewalls. For this, the FCM passes the number of replicas to the firewall-controller. Clusters with a single firewall keep `random`, so their open outgoing connections are still reset during a rolling update. The base rules keep it as well, because their connections cannot survive a failover anyway. With two firewalls, the problem can occur again. This has to be tested with many nodes and connections to one backend, and with DNS.
 
 ### Announcing the Distance
 
@@ -224,7 +226,7 @@ The `FirewallDeployment` already has the field `replicas`. Cluster API uses the 
 ## Impact on Users
 
 - High availability is opt-in and requires a second machine, which acquires one more ephemeral IP per external network.
-- Open outgoing connections only survive a failover or a rolling update with `egressRules`.
+- Open outgoing connections only survive a failover or a rolling update with two firewalls and `egressRules`.
 - Clusters with one firewall benefit from shorter interruptions during rolling updates and resets instead of hanging connections.
 - Outgoing UDP traffic may get a new mapping after a failover.
 - Accepting packets outside of the TCP window (`nf_conntrack_tcp_be_liberal`) applies to all firewalls.
@@ -233,7 +235,7 @@ The `FirewallDeployment` already has the field `replicas`. Cluster API uses the 
 ## Roadmap
 
 1. **Distance**: port the pull requests, export route map, distance step, assignment and rolling update in the FCM. The os-installer and the FCM have to be released first, because the firewall-controller uses the distance step from the API of the FCM. They are followed by metal-hammer, firewall-controller and metal-images, then GEPM.
-2. **Connections**: reset rule, SNAT without `random`, Suricata, FQDN state.
+2. **Connections**: reset rule, SNAT without `random` for two firewalls, Suricata, FQDN state.
 3. **Detection**: BGP timers and health check.
 4. **Release**: `replicas` in GEPM, documentation, automated failover test in the mini-lab.
 
@@ -241,7 +243,7 @@ Non-goals are more than one active firewall and failover between partitions or z
 
 ## Open Questions
 
-- Can `random` be removed for clusters with a high connection rate?
+- Is the early reuse of source ports a problem for clusters with two firewalls, `egressRules` and a high connection rate?
 - Do flowtables ([firewall-controller#158](https://github.com/metal-stack/firewall-controller/pull/158)) work with the failover, if this is picked up again?
 
 ## Appendix: Tests
