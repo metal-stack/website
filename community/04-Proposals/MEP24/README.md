@@ -93,7 +93,7 @@ The active firewall announces the shortest path and attracts all traffic. The st
 | not set | ephemeral, different per firewall | are reset | add the reset rule |
 | set | static, shared by both firewalls | survive | remove `random`, announce the IPs with the distance |
 
-This is also how firewalls get their IPs today. No static IP is allocated automatically. Clusters that need stable outgoing connections or a fixed outgoing IP, for example for an allowlist, should configure `egressRules`.
+This is also how firewalls get their IPs today. `egressRules` only support IPv4. IPv6 connections are translated to the own IP of the firewall, so they are reset in both cases. No static IP is allocated automatically. Clusters that need stable outgoing connections or a fixed outgoing IP, for example for an allowlist, should configure `egressRules`.
 
 The outgoing IP of the cluster (SNAT address) must not be confused with the firewall's own IP:
 
@@ -232,7 +232,7 @@ The `FirewallDeployment` already has the field `replicas`. Cluster API uses the 
 
 ## Roadmap
 
-1. **Distance**: port the pull requests, export route map, distance step, assignment and rolling update in the FCM. The os-installer has to be released first, followed by metal-hammer, firewall-controller and metal-images, then FCM and GEPM.
+1. **Distance**: port the pull requests, export route map, distance step, assignment and rolling update in the FCM. The os-installer and the FCM have to be released first, because the firewall-controller uses the distance step from the API of the FCM. They are followed by metal-hammer, firewall-controller and metal-images, then GEPM.
 2. **Connections**: reset rule, SNAT without `random`, Suricata, FQDN state.
 3. **Detection**: BGP timers and health check.
 4. **Release**: `replicas` in GEPM, documentation, automated failover test in the mini-lab.
