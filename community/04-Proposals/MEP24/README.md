@@ -80,7 +80,7 @@ Open outgoing connections of **pods** need one more change, on the workers. A wo
 
 In the mini-lab, this happened in a **planned** rolling update of a pair with `egressRules`: of 200 connections from 8 pods, all 125 that used the affected port were lost. In the demo rack, it occurred after a failed link and a power off.
 
-The path length is not relevant for a worker, because both leaf switches reach the active firewall. With `bgp bestpath as-path ignore` in the FRR configuration of the workers, the route did not change anymore, and none of the 200 connections was lost in a rolling update and a failover. We propose to add this to the template for machines in the os-installer. It is **not implemented yet**, and existing workers only get it when they are replaced. If a link or a leaf switch fails, the connections that used it are still lost.
+The path length is not relevant for a worker, because both leaf switches reach the active firewall. With `bgp bestpath as-path ignore` in the FRR configuration of the workers, the route did not change anymore, and none of the 200 connections was lost in a rolling update and a failover. This is implemented in [os-installer#22](https://github.com/metal-stack/os-installer/pull/22), independent of this proposal, because clusters with one firewall are affected as well: if their firewall loses one of its two links, connections of pods are lost today. Existing workers only get the change when they are replaced. If a link or a leaf switch fails, the connections that used it are still lost.
 
 This also applies to connections to service IPs, for example watches or large downloads: the new firewall adopts them with the next ACK of the client. UDP behaves alike, but was not tested.
 
