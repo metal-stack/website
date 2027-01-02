@@ -66,7 +66,7 @@ With `nf_conntrack_tcp_loose=1` (kernel default), Linux adopts an established TC
 | Incoming, client sends first | all survive |
 | Outgoing, different IP per firewall (no `egressRules`, stays the default) | all reset. Without the reset rule below, they **hang** if the remote side silently drops unknown packets |
 | Outgoing, same IP, SNAT with `random` (`egressRules`, current configuration) | all reset |
-| Outgoing, same IP, SNAT without `random` (`egressRules` and two firewalls, with this MEP) | all survive, because the source port is preserved. |
+| Outgoing, same IP, SNAT without `random` (`egressRules` and two firewalls, with this MEP) | all survive, because the source port is preserved. Pods need a [change on the workers](#connections-of-pods). |
 
 Consequences:
 
@@ -74,7 +74,13 @@ Consequences:
 - A firewall that was only unavailable for a short time still has its old connection table. The TCP windows are outdated when it takes over again, so it drops the packets as invalid. With `nf_conntrack_tcp_be_liberal=1`, the connections survive, but packets outside of the TCP window are not dropped anymore.
 - If the side that did **not** open the connection sends first after the failover, its packets are dropped until the other side sends something. Applications waiting for data, like watches or message queues, should use short TCP keepalive intervals.
 
-In the demo rack, connections survived as described, with one exception: if a failed link or a power off moves the route of a worker to its other port, open outgoing connections of **pods** are reset. The worker masquerades them, and Linux drops masqueraded connections when their interface changes. This happens on the worker, independent of the firewalls.
+#### Connections of Pods
+
+Open outgoing connections of **pods** need one more change, on the workers. A worker uses both of its ports equally, as long as both leaf switches announce the same path length. When the traffic moves to another firewall, one leaf switch learns the new path a moment earlier, or announces a longer path permanently. The worker then only uses one port. Calico masquerades the connections of pods on the worker, and Linux drops masqueraded connections when their interface changes. Connections of pods with `hostNetwork` and incoming connections are not affected.
+
+In the mini-lab, this happened in a **planned** rolling update of a pair with `egressRules`: of 200 connections from 8 pods, all 125 that used the affected port were lost. In the demo rack, it occurred after a failed link and a power off.
+
+The path length is not relevant for a worker, because both leaf switches reach the active firewall. With `bgp bestpath as-path ignore` in the FRR configuration of the workers, the route did not change anymore, and none of the 200 connections was lost in a rolling update and a failover. We propose to add this to the template for machines in the os-installer. It is **not implemented yet**, and existing workers only get it when they are replaced. If a link or a leaf switch fails, the connections that used it are still lost.
 
 This also applies to connections to service IPs, for example watches or large downloads: the new firewall adopts them with the next ACK of the client. UDP behaves alike, but was not tested.
 
@@ -91,9 +97,9 @@ The active firewall announces the shortest path and attracts all traffic. The st
 | `egressRules` | Outgoing IP | Open outgoing connections after a failover | Change |
 | :--- | :--- | :--- | :--- |
 | not set | ephemeral, different per firewall | are reset | add the reset rule |
-| set | static, shared by both firewalls | survive | remove `random` with two firewalls, announce the IPs with the distance |
+| set | static, shared by both firewalls | survive, for pods with a [change on the workers](#connections-of-pods) | remove `random` with two firewalls, announce the IPs with the distance |
 
-This is also how firewalls get their IPs today. `egressRules` only support IPv4. IPv6 connections are translated to the own IP of the firewall, so they are reset in both cases. No static IP is allocated automatically. Clusters that need stable outgoing connections or a fixed outgoing IP, for example for an allowlist, should configure `egressRules`.
+This is also how firewalls get their IPs today. `egressRules` only support IPv4. IPv6 is not translated anymore: the os-installer masqueraded it until now, and announces the node networks to the external networks instead. So, open outgoing IPv6 connections also survive without `egressRules`. No static IP is allocated automatically. Clusters that need stable outgoing connections or a fixed outgoing IP, for example for an allowlist, should configure `egressRules`.
 
 The outgoing IP of the cluster (SNAT address) must not be confused with the firewall's own IP:
 
@@ -111,6 +117,13 @@ With `egressRules`, both IPs are configured on the same interface, and Linux use
 `random` was introduced because of [firewall-controller#180](https://github.com/metal-stack/firewall-controller/issues/180): without it, the firewall keeps the source port that the node has chosen. If many nodes open many connections to the same backend, they reuse the same port too early, and the backend or a firewall in between drops the new connection. It was added to the base rules in [metal-networker#107](https://github.com/metal-stack-attic/metal-networker/pull/107) and to `egressRules` in [firewall-controller#182](https://github.com/metal-stack/firewall-controller/pull/182).
 
 Therefore, `random` is only removed for `egressRules` of clusters with two firewalls. For this, the FCM passes the number of replicas to the firewall-controller. Clusters with a single firewall keep `random`, so their open outgoing connections are still reset during a rolling update. The base rules keep it as well, because their connections cannot survive a failover anyway. With two firewalls, the problem can occur again. This has to be tested with many nodes and connections to one backend, and with DNS.
+
+Several IPs in an egress rule help against this, if the rule is changed for two firewalls:
+
+- Today, the IP is chosen by a hash of the destination IP and the source port. Without `random`, nodes that use the same port for the same backend would also get the same IP, so further IPs would not provide more ports. The IP of the node has to be part of the hash.
+- nftables uses a different random seed on every firewall. The standby would choose another IP for the same connection, and the connection would be lost. Both firewalls have to use the same fixed seed.
+
+This only works for TCP. With several IPs, the rule does not match UDP, which is already the case today.
 
 ### Announcing the Distance
 
@@ -162,7 +175,7 @@ The [measured](#appendix-tests) minimum depends on the location of the two firew
 
 Therefore, the number of hops per distance is configurable for each partition as `firewallDistanceStep` (`1` to `9`, default `5`). Only partitions in which the firewalls of a cluster can be placed in different pods need `9`. The FCM still assigns the distances `0` to `4` and `8`, and the firewall-controller multiplies them with the step.
 
-The longest distance `8` is an exception. It is always 45 hops, because it is already used at boot, when the step is not known yet. This is longer than all other distances, which are at most 4 x 9 = 36 hops.
+The longest distance `8` is an exception. It is always 45 hops, because it is already used at boot, when the step is not known yet. The os-installer only uses it for the first boot. The firewall-controller writes the boot configuration for all later starts of FRR, because older versions do not support distances. They would keep the longest distance after a start of FRR until the next reconciliation. This is longer than all other distances, which are at most 4 x 9 = 36 hops.
 
 ### Assigning the Distance
 
@@ -229,10 +242,11 @@ Existing clusters keep a single firewall until `replicas: 2` is set. The firewal
 
 ### Operator: Prepare the Platform
 
-1. Update the metal-hammer in all partitions, the FCM and GEPM.
-2. Add the new firewall image to the `CloudProfile`, and set `firewallDistanceStep` if the default does not fit the partition.
-3. Add the new firewall-controller as `preview`. Clusters with the version `auto` only use `supported` versions. Otherwise, they would get it at once on their old image. The changed FRR configuration is then reloaded, and the old image restarts FRR two minutes later, which interrupts the traffic for a few seconds.
-4. Classify the version as `supported` when the clusters have the new image. If the short interruption is acceptable, this can be done earlier.
+1. Provide a build of the current firewall image that contains the fixed reload of FRR ([metal-images#482](https://github.com/metal-stack/metal-images/issues/482)). Until then, every changed FRR configuration interrupts the traffic of a firewall for 7 to 11 s, two minutes after the reload.
+2. Update the metal-hammer in all partitions, the FCM and GEPM. Free machines that already wait for an allocation keep the old metal-hammer until they are rebooted.
+3. Add the new firewall image to the `CloudProfile`, and set `firewallDistanceStep` if the default does not fit the partition.
+4. Add the new firewall-controller as `preview`. Clusters with the version `auto` only use `supported` versions. Otherwise, they would get it at once on their old image. The changed FRR configuration is then reloaded, and the old image restarts FRR two minutes later, which interrupts the traffic for a few seconds.
+5. Classify the version as `supported` when the clusters have the new image. If the short interruption is acceptable, this can be done earlier.
 
 ### User: Add a Standby
 
@@ -243,6 +257,7 @@ Both steps can also be done at once, the FCM then creates a new set with two fir
 
 - Each firewall needs a free machine and an ephemeral IP per external network. Rolling updates of a pair temporarily need two further machines instead of one.
 - Without `egressRules`, a failover changes the outgoing IP of the cluster. Allowlists have to contain static IPs from `egressRules`, because the ephemeral IPs change with every replacement.
+- The new firewall-controller does not masquerade IPv6 anymore. This takes effect with its update, even if the firewall is not replaced, and breaks open outgoing IPv6 connections once. In clusters with IPv6, the node addresses become visible outside and have to be routed there. Allowlists with the IPv6 address of the firewall do not match anymore. Nodes with unique local addresses lose their outgoing IPv6 connectivity.
 - With `egressRules`, connections that were opened before the second step still have a random source port. They do not survive a later failover.
 
 ### Safeguards
@@ -255,21 +270,36 @@ Both steps can also be done at once, the FCM then creates a new set with two fir
 
 With `replicas: 1`, the FCM deletes the standby and the active firewall keeps the traffic. The firewall-controller must not be downgraded as long as there are two firewalls, which GEPM also rejects.
 
-The migration was not tested as a whole yet. It has to be tested in the mini-lab, starting with a cluster that uses the released versions of all components.
+### Test Results
+
+The migration was tested in the mini-lab, starting with a cluster that used the released versions of all components. Probes opened 20 new incoming connections per second, and 100 incoming and 200 outgoing connections stayed open. The cluster had static IPs in its `egressRules`. The outgoing connections came from a pod with `hostNetwork`, see [above](#connections-of-pods) for other pods.
+
+| Step | Longest interruption | Open incoming connections | Open outgoing connections |
+| :--- | :--- | :--- | :--- |
+| Update of the platform | 0.8 s | no loss (1 connection) | no loss |
+| Firewall image and firewall-controller, still one firewall | 0.4 s, 1.2 s outgoing | no loss | all lost, as expected |
+| `replicas: 2` | none | no loss (1 connection) | no loss |
+| Failover, active firewall frozen | 3.6 s | no loss | no loss |
+| Rolling update of the pair | 0.8 s, 1.2 s outgoing | no loss | no loss |
+| Back to `replicas: 1` | none | no loss (1 connection) | no loss |
+| Back to the released image and firewall-controller | 14 s, because of the old image | no loss | all lost, as expected |
+
+GEPM rejected two firewalls with the released firewall-controller, a downgrade with two firewalls and more than two firewalls.
 
 ## Impact on Users
 
 - High availability is opt-in and requires a second machine, which acquires one more ephemeral IP per external network.
-- Open outgoing connections only survive a failover or a rolling update with two firewalls and `egressRules`.
+- Open outgoing connections only survive a failover or a rolling update with two firewalls and `egressRules`. Those of pods additionally need a [change on the workers](#connections-of-pods).
 - Clusters with one firewall benefit from shorter interruptions during rolling updates and resets instead of hanging connections.
 - Outgoing UDP traffic may get a new mapping after a failover.
+- IPv6 is not masqueraded anymore, which affects all firewalls.
 - Accepting packets outside of the TCP window (`nf_conntrack_tcp_be_liberal`) applies to all firewalls.
 - Existing clusters have to replace their firewall once before they can use a standby, see [above](#migration-of-existing-clusters).
 
 ## Roadmap
 
 1. **Distance**: port the pull requests, export route map, distance step, assignment and rolling update in the FCM. The os-installer and the FCM have to be released first, because the firewall-controller uses the distance step from the API of the FCM. They are followed by metal-hammer, firewall-controller and metal-images, then GEPM.
-2. **Connections**: reset rule, SNAT without `random` for two firewalls, Suricata, FQDN state.
+2. **Connections**: reset rule, SNAT without `random` and with the same hash for two firewalls, path length on the workers, Suricata, FQDN state.
 3. **Detection**: BGP timers and health check.
 4. **Release**: `replicas` in GEPM, documentation, automated failover and migration test in the mini-lab.
 
@@ -282,10 +312,11 @@ Non-goals are more than one active firewall and failover between partitions or z
 
 ## Appendix: Tests
 
-- **Mini-lab**: a shoot with two firewalls and two virtual leaf switches (community version of SONiC). The active firewall was frozen, its rules were deleted, FRR was restarted, and both firewalls were replaced by rolling updates. Open incoming connections survived in all cases. None of 200 open outgoing connections was lost in two rolling updates and a failover by the health check, but one broke in an earlier update for an unknown reason.
+- **Mini-lab**: a shoot with two firewalls and two virtual leaf switches (community version of SONiC). The active firewall was frozen, its rules were deleted, FRR was restarted, and both firewalls were replaced by rolling updates. Open incoming connections survived in all cases. None of 200 open outgoing connections was lost in two rolling updates and a failover by the health check, but one broke in an earlier update. It was a connection of a pod, see [above](#connections-of-pods). With two IPs in the egress rule, the 200 connections were spread evenly and survived a failover and a rolling update as well. The steps of the [migration](#test-results) were tested in the same lab.
 - **Demo rack**: a shoot with two firewalls on real servers, connected to two SONiC leaf switches and a spine, with 50 open connections per direction and 50 new connections per second. Both firewalls were in the same rack with one hop per distance. The boot configuration with the longest distance is essential: without it in the metal-hammer, a rolling update stalled the traffic for 27 s. With it, all 150 open connections survived. The failovers were repeated with 5 hops, set by hand: 0.4 s after a power off, 2.8 s after a kernel crash, 0.8 s with one and 1.5 s with both links down, 4.8 s after the rules were deleted and 0.6 s after a restart of FRR. So, the larger step does not slow down the failover noticeably.
 - **Network namespaces**: detection times and the behavior of 40 established TCP connections per case.
 - **Distance step**: the three topologies were built in network namespaces with FRR on all nodes. Connections between servers in all racks, the internet and other firewalls were checked with 0 to 10 additional hops, also with one failed link of the active firewall. All values from the minimum on worked. The value for different racks was confirmed on real SONiC switches with a spine, where up to 4 hops failed and 5 worked. Different pods and leaf switches directly connected to the exit switches were not tested on real switches.
-- **Not tested**: many BGP sessions per leaf switch, rolling updates with a step of 5, failover times with a step of 9, placement of the firewalls in different racks by the FCM, UDP, IPv6 and `toFQDNs`.
+- **IPv6**: a machine and a firewall with a dual-stack network in the mini-lab. Outgoing IPv6 connections arrived with the address of the machine, IPv4 was still masqueraded. Incoming IPv6 connections were not tested.
+- **Not tested**: many BGP sessions per leaf switch, failover times with a step of 9, placement of the firewalls in different racks by the FCM, UDP, IPv6 with two firewalls and `toFQDNs`.
 
 **To be observed:** in the mini-lab, one rolling update got stuck, because `bgpd` on the leaf switches did not know the prefix lists for the new firewalls after a crash of `mgmtd` (FRR 10.3). The old firewalls kept the traffic. This did not occur in the demo rack. It is independent of the proposal, but affects every replacement of a firewall.
